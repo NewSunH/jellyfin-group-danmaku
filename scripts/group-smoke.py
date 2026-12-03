@@ -44,7 +44,7 @@ def wait_for_wizard(admin, expected_name):
     while time.monotonic() < deadline:
         try:
             info = admin.call("GET", "/System/Info/Public")
-        except (URLError, RuntimeError, TimeoutError):
+        except (ConnectionError, URLError, RuntimeError, TimeoutError):
             time.sleep(1)
             continue
         if "StartupWizardCompleted" in info:
