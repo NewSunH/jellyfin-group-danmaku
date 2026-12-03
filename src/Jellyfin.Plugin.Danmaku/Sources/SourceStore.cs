@@ -30,12 +30,15 @@ public sealed record ProviderSettings(string BaseUrl = "", string AppId = "", st
     }
 }
 
-public sealed record SourceOverride(long? EpisodeId = null, string Kind = "dandanplay");
-public sealed record SourceSnapshot(ProviderSettings Provider, SourceOverride Override, long Revision);
+public sealed record SourceOverride(long? EpisodeId = null, string Kind = "dandanplay")
+{
+    internal bool IsValid() => (EpisodeId is null or (> 0 and <= 9007199254740991L)) && Kind is "dandanplay" or "bilibili";
+}
+public sealed record SourceSnapshot(ProviderSettings Provider, SourceOverride Override, long Revision, string Binding = "auto");
 public sealed record ProviderUpdate(string BaseUrl, string? AppId, string? AppSecret);
 internal sealed record SourceFile(ProviderSettings Provider, Dictionary<Guid, SourceOverride> Overrides);
 
-public sealed class SourceStore(IApplicationPaths paths)
+public sealed class SourceStore(IApplicationPaths paths, DanmakuUserPreferences preferences)
 {
     private readonly string directory = Path.Combine(paths.DataPath, "danmaku-sources");
     private readonly object gate = new();
@@ -59,7 +62,26 @@ public sealed class SourceStore(IApplicationPaths paths)
         lock (gate)
         {
             var state = Current;
-            return new(state.Provider, state.Overrides.GetValueOrDefault(item) ?? new(), revision);
+            var binding = state.Overrides.GetValueOrDefault(item);
+            return new(state.Provider, binding ?? new(), revision, binding?.EpisodeId is null ? "auto" : "admin");
+        }
+    }
+
+    public SourceSnapshot ReadForUser(Guid item, Guid user)
+    {
+        var source = Read(item);
+        if (source.Override.EpisodeId.HasValue) return source;
+        var personal = preferences.GetSource(user, item);
+        return personal.EpisodeId.HasValue ? source with { Override = personal, Binding = "personal" } : source;
+    }
+
+    public bool TrySetForUser(Guid item, Guid user, SourceOverride value)
+    {
+        lock (gate)
+        {
+            if (Current.Overrides.ContainsKey(item)) return false;
+            preferences.SetSource(user, item, value);
+            return true;
         }
     }
 

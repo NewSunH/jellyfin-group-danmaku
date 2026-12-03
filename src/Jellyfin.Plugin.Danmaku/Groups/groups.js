@@ -10,7 +10,7 @@
         ['#81dfae','绿色'],['#ffa6c9','粉色'],['#c8afff','紫色']];
     const placements = [['scroll','滚动'],['top','置顶'],['bottom','置底']];
     const sourceLabels = {
-        matched:'已自动匹配', manual:'管理员指定', unmatched:'没有匹配的弹幕源',
+        matched:'已自动匹配', manual:'管理员指定', personal:'我的选择', unmatched:'没有匹配的弹幕源',
         ambiguous:'有多个候选，待管理员指定', unconfigured:'尚未配置外部弹幕源',
         empty:'已找到来源，该集暂无弹幕', unavailable:'外部弹幕暂时不可用', disabled:'站外弹幕已关闭', xml:'本地 XML'
     };
@@ -120,14 +120,26 @@
         if (params) url.search = new URLSearchParams(params);
         return {url, token:api.accessToken()};
     }
-    async function request(path, {params, signal, body, xml}={}) {
+    async function request(path, {params, signal, body, xml, method=body?'POST':'GET'}={}) {
         const {url,token} = endpoint(path,params);
         const headers = {Authorization:'MediaBrowser Token="' + token + '"'};
         if (body) headers['Content-Type']='application/json';
-        const response = await fetch(url, {method:body?'POST':'GET', signal, headers,
+        const response = await fetch(url, {method, signal, headers,
             credentials:'same-origin', redirect:'error', cache:'no-store', body:body ? JSON.stringify(body) : undefined});
         if (!response.ok) throw Object.assign(Error('Danmaku request failed'), {status:response.status});
+        if (response.status===204) return;
         return xml ? response.text() : response.json();
+    }
+    async function groupPreference(enabled, signal) {
+        const path='Danmaku/Group/Preference';
+        if (enabled===undefined) {
+            const result=await request(path,{signal});
+            if (typeof result?.enabled!=='boolean') throw Error('Invalid account preference');
+            return result.enabled;
+        }
+        await request(path,{method:'PUT',body:{enabled},signal});
+        window.dispatchEvent(new Event('danmaku-group-preference-changed'));
+        return enabled;
     }
     function groupRequest(ctx,body,signal) {
         return request('Danmaku/Group/Items/'+ctx.item+'/Comments', {params:{mediaSourceId:ctx.source},body,signal});
@@ -174,6 +186,8 @@
     }
     function revokeGroup(ctx) {
         ctx.groupRequest?.abort();
+        ctx.groupRequest=undefined;
+        ctx.groupLoading=false;
         ctx.pending?.operation?.abort();
         ctx.pending = undefined;
         ctx.member = false;
@@ -206,6 +220,7 @@
     }
     function endPlayback() {
         clearTimeout(state?.policyRetry);
+        state?.preferenceRead?.abort();
         state?.lifetime.abort();
         state?.groupRequest?.abort();
         state?.sourceRequest?.abort();
@@ -216,6 +231,51 @@
     }
     function active(ctx) { return state === ctx && !ctx.lifetime.signal.aborted; }
 
+    function applyGroupPreference(ctx, enabled) {
+        if (ctx.groupEnabled===enabled) return;
+        ctx.groupEnabled=enabled;
+        if (enabled!==true) revokeGroup(ctx);
+        else if (displayMode(ctx)!=='off') loadGroup(ctx);
+    }
+    async function readGroupPreference(ctx) {
+        if (!active(ctx) || ctx.savingPreference || !ctx.policy || ctx.policy==='off') return;
+        ctx.preferenceRead?.abort();
+        const read=ctx.preferenceRead=new AbortController();
+        try {
+            const enabled=await groupPreference(undefined,read.signal);
+            if (!active(ctx) || read.signal.aborted) return;
+            ctx.preferenceMessage='';
+            applyGroupPreference(ctx,enabled);
+        } catch {
+            if (!active(ctx) || read.signal.aborted) return;
+            applyGroupPreference(ctx,undefined);
+            ctx.preferenceMessage='暂时无法读取账号设置。';
+        } finally {
+            if (ctx.preferenceRead===read) ctx.preferenceRead=undefined;
+        }
+        updatePanel();
+    }
+    async function saveGroupPreference(ctx, enabled) {
+        if (!active(ctx) || ctx.savingPreference || ctx.groupEnabled===undefined) return;
+        ctx.preferenceRead?.abort();
+        ctx.savingPreference=true;
+        ctx.preferenceMessage='';
+        updatePanel();
+        try {
+            await groupPreference(enabled);
+            if (active(ctx)) applyGroupPreference(ctx,enabled);
+        } catch {
+            if (active(ctx)) {
+                // The server may have saved the choice before the response was lost.
+                ctx.savingPreference=false;
+                await readGroupPreference(ctx);
+                if (active(ctx) && ctx.groupEnabled!==enabled) ctx.preferenceMessage='保存未确认，请重试。';
+            }
+        } finally {
+            ctx.savingPreference=false;
+            if (active(ctx)) updatePanel();
+        }
+    }
     async function readPolicy(ctx) {
         if (ctx.policyPending) return;
         clearTimeout(ctx.policyRetry);
@@ -228,9 +288,9 @@
             const next = modes.includes(result.mode) ? result.mode : 'off';
             if (next !== ctx.policy) {
                 ctx.policy = next;
-                // A policy change may also change membership or the configured source.
                 applyMode(ctx,true);
             }
+            if (next!=='off') readGroupPreference(ctx);
         } catch (error) {
             if (active(ctx)) {
                 if (ctx.policy !== undefined) {
@@ -248,6 +308,7 @@
         }
     }
     async function loadGroup(ctx) {
+        if (ctx.groupEnabled!==true || displayMode(ctx)==='off') return;
         const operation = ctx.groupRequest = new AbortController();
         ctx.groupLoading = true;
         ctx.lastGroupAt = Date.now();
@@ -259,7 +320,10 @@
             ctx.groupError = false;
         } catch (err) {
             if (!active(ctx) || operation.signal.aborted) return;
-            if (denied(err.status)) revokeGroup(ctx);
+            if (denied(err.status)) {
+                revokeGroup(ctx);
+                if (err.status===403) readGroupPreference(ctx);
+            }
             else {
                 ctx.member ??= false;
                 ctx.groupError = true;
@@ -280,7 +344,7 @@
             if (!active(ctx) || operation.signal.aborted) return;
             let comments = Array.isArray(data.comments) ? data.comments : [];
             let status = data.status;
-            if (!comments.length && ['unconfigured','unmatched','ambiguous','empty'].includes(status)) {
+            if (!comments.length && data.binding==='auto' && ['unconfigured','unmatched','ambiguous','empty'].includes(status)) {
                 // Local XML is an optional existing plug-in. Manual bindings and provider errors are authoritative.
                 try {
                     const text = await request('api/danmu/'+ctx.item+'/raw', {signal:operation.signal,xml:true});
@@ -311,6 +375,13 @@
         ctx.sourceState='';
         ctx.sourceTitle='';
     }
+    function reloadSource(ctx) {
+        clearSource(ctx);
+        overlay.clear();
+        externalVideo=undefined;
+        if (displayMode(ctx)==='all') loadSource(ctx);
+        updatePanel();
+    }
     function applyMode(ctx, reset=false) {
         const mode = displayMode(ctx);
         if (!ctx.policy || ctx.policy==='off') removeControls();
@@ -320,7 +391,7 @@
         }
         if (reset || mode!=='all') clearSource(ctx);
         releaseGraphics();
-        if (mode!=='off' && !ctx.groupRequest) loadGroup(ctx);
+        if (mode!=='off' && ctx.groupEnabled && !ctx.groupRequest) loadGroup(ctx);
         if (mode==='all' && !ctx.sourceRequest) loadSource(ctx);
         refresh();
         updatePanel();
@@ -365,7 +436,10 @@
             confirmPost(ctx,confirmed);
         } catch (error) {
             if (!active(ctx) || ctx.pending!==post) return;
-            if (denied(error.status)) revokeGroup(ctx);
+            if (denied(error.status)) {
+                revokeGroup(ctx);
+                if (error.status===403) readGroupPreference(ctx);
+            }
             else if (error.status>=400 && error.status<500 && error.status!==408 && error.status!==429) {
                 ctx.ownPosts.delete(post.key);
                 ctx.comments = ctx.comments.filter(c=>commentKey(c)!==post.key);
@@ -408,6 +482,18 @@
 #danmakuPanel .dmk-close{width:2rem;height:2rem;display:grid;place-items:center;border:0;border-radius:50%;color:#bdcad8;background:#ffffff0d;font-size:1.35rem;line-height:1}
 #danmakuPanel .dmk-body{padding:0 1.05rem 1rem}
 #danmakuPanel .dmk-modes{display:flex;gap:.2rem;padding:.22rem;border-radius:.65rem;background:#0e151e}
+#danmakuPanel .dmk-scope-label{margin-bottom:.35rem;color:#b8c4d4;font-size:.8rem}
+#danmakuPanel .dmk-account-option{display:flex;align-items:center;gap:.45rem;margin:.85rem 0 0;cursor:pointer}
+#danmakuPanel .dmk-account-option input{margin:0;accent-color:#85d8ef}
+#danmakuPanel .dmk-account-option small{margin-left:auto;color:#acc0d3}
+#danmakuPanel .dmk-account-status{color:#b8c4d4;font-size:.82rem}
+#danmakuPanel .dmk-account-status button{margin-left:.5rem}
+#danmakuPanel .dmk-source-choice fieldset{display:grid;gap:.45rem;border:0;padding:.5rem 0 0;margin:0;min-width:0}
+#danmakuPanel .dmk-source-choice label{display:grid;gap:.2rem;color:#b8c4d4;font-size:.85rem}
+#danmakuPanel .dmk-source-choice :is(input,select){width:100%;box-sizing:border-box;max-width:100%;min-height:2.2rem;background:#101721;color:inherit;border:1px solid #445364;border-radius:.4rem}
+#danmakuPanel .dmk-source-actions{display:flex;flex-wrap:wrap;gap:.35rem}
+#danmakuPanel .dmk-source-choice :is(button,output){font-size:.85rem}
+#danmakuPanel .dmk-source-choice output{display:block;margin-top:.35rem;color:#b8c4d4}
 #danmakuPanel .dmk-modes button{flex:1;background:transparent;color:#b8c4d4;border:0;border-radius:.45rem;min-height:2.2rem;padding:.2rem .35rem;font-size:.87rem;font-weight:550}
 #danmakuPanel .dmk-modes button[aria-pressed=true]{background:#33465a;color:#d4f3ff}
 #danmakuPanel .dmk-composer{margin:1.05rem 0 0}
@@ -502,7 +588,10 @@
         dialog.innerHTML=`
 <header><h2 id="dmk-title">弹幕</h2><button class="dmk-close" type="button" aria-label="关闭面板">×</button></header>
 <div class="dmk-body">
-    <div class="dmk-modes" role="group" aria-label="弹幕显示范围"></div>
+    <div class="dmk-scope-label" id="dmk-scope">本设备显示范围</div>
+    <div class="dmk-modes" role="group" aria-labelledby="dmk-scope"></div>
+    <label class="dmk-account-option"><input type="checkbox" id="dmk-group-enabled" disabled>开启站内弹幕<small>随账号同步</small></label>
+    <div class="dmk-account-status"><span role="status"></span><button type="button" hidden>重新读取</button></div>
     <form class="dmk-composer" hidden>
         <label class="dmk-compose-label" for="dmk-message"><span>发送站内弹幕</span><time></time></label>
         <div class="dmk-inputrow"><input id="dmk-message" type="text" autocomplete="off" maxlength="240" placeholder="在这一刻说点什么…" aria-label="群内弹幕内容"><button class="dmk-send" type="submit" disabled>发送</button></div>
@@ -516,9 +605,22 @@
     </form>
     <p class="dmk-feedback" role="status" aria-live="polite"></p>
     <p class="dmk-source"></p>
-    <details><summary>外观与过滤</summary><div class="dmk-settings"></div></details>
+    <details class="dmk-source-choice" data-external><summary>本集弹幕源</summary>
+        <fieldset disabled>
+            <label>来源<select class="dmk-kind"><option value="dandanplay">弹弹play 兼容服务</option><option value="bilibili">哔哩哔哩 CID</option></select></label>
+            <label>节目编号或 CID<input class="dmk-episode-id" type="text" inputmode="numeric" pattern="[0-9]+"></label>
+            <select class="dmk-candidates" aria-label="候选弹幕源" hidden></select>
+            <div class="dmk-source-actions"><button type="button" data-source="candidates">查找候选</button>
+                <button type="button" data-source="save">保存到我的账号</button><button type="button" data-source="clear">恢复自动匹配</button></div>
+        </fieldset>
+        <output aria-live="polite"></output>
+    </details>
+    <details class="dmk-appearance"><summary>外观与过滤</summary><div class="dmk-settings"></div></details>
 </div>`;
         (document.fullscreenElement || document.body).append(dialog);
+        dialog.querySelector('#dmk-group-enabled').addEventListener('change',e=>saveGroupPreference(ctx,e.target.checked));
+        dialog.querySelector('.dmk-account-status button').addEventListener('click',()=>readGroupPreference(ctx));
+        readGroupPreference(ctx);
         const choices=dialog.querySelector('.dmk-modes');
         for (const value of modes) {
             const choice=document.createElement('button');
@@ -562,6 +664,7 @@
             submitPost(ctx,dialog);
         });
         setupAppearance(dialog,ctx);
+        setupSourceChoice(dialog,ctx);
         dialog.querySelector('.dmk-close').addEventListener('click',()=>dialog.close());
         dialog.addEventListener('click',event=>{
             if (event.target!==dialog) return;
@@ -620,6 +723,11 @@
     function updatePanel() {
         if (!panel || !state) return;
         const ctx=state, mode=displayMode(ctx);
+        const toggle=panel.querySelector('#dmk-group-enabled'), accountStatus=panel.querySelector('.dmk-account-status');
+        toggle.disabled=ctx.savingPreference || ctx.groupEnabled===undefined;
+        toggle.checked=ctx.groupEnabled===true;
+        accountStatus.querySelector('span').textContent=ctx.savingPreference?'正在保存…':ctx.preferenceMessage || '';
+        accountStatus.querySelector('button').hidden=ctx.groupEnabled!==undefined || !ctx.preferenceMessage;
         for (const option of panel.querySelectorAll('[data-mode]')) {
             option.hidden=option.dataset.mode==='all' && ctx.policy!=='all';
             option.setAttribute('aria-pressed',String(option.dataset.mode===mode));
@@ -627,15 +735,96 @@
         const form=panel.querySelector('form');
         form.hidden=!ctx.member || mode==='off';
         if (!form.hidden) updateComposer(ctx,form);
-        panel.querySelector('details').hidden=mode==='off';
+        panel.querySelector('.dmk-appearance').hidden=mode==='off';
+        if (mode!=='all') panel.querySelector('.dmk-source-choice').open=false;
         panel.querySelectorAll('[data-external]').forEach(el=>{el.hidden=mode!=='all';});
         const status=panel.querySelector('.dmk-feedback');
-        if (mode!=='off' && ctx.member===false) status.textContent=ctx.groupError?'暂时无法读取站内弹幕。':'此账号没有站内弹幕的收发权限。';
+        if (mode!=='off' && ctx.groupEnabled && ctx.member===false) status.textContent=ctx.groupError?'暂时无法读取站内弹幕。':'无法访问此影片的站内弹幕。';
         else status.textContent=mode==='off' ? '' : ctx.feedback;
         const source=panel.querySelector('.dmk-source');
         const info=ctx.sourceState==='loading'?'正在匹配…':sourceLabels[ctx.sourceState] || '';
-        const title=['matched','manual'].includes(ctx.sourceState) ? ctx.sourceTitle : '';
+        const title=['matched','manual','personal'].includes(ctx.sourceState) ? ctx.sourceTitle : '';
         source.textContent=mode==='all' && info ? '站外弹幕 · '+info+(title?' · '+title:'') : '';
+    }
+    function setupSourceChoice(dialog,ctx) {
+        const details=dialog.querySelector('.dmk-source-choice'), fields=details.querySelector('fieldset');
+        const kind=fields.querySelector('.dmk-kind'), id=fields.querySelector('.dmk-episode-id');
+        const candidates=fields.querySelector('.dmk-candidates'), status=details.querySelector('output');
+        const path='Danmaku/Sources/Items/'+ctx.item+'/';
+        const signal=ctx.lifetime.signal;
+        let revision=0;
+        const current=seq=>seq===revision && panel===dialog && active(ctx) && displayMode(ctx)==='all' && details.open;
+        async function readChoice() {
+            const seq=++revision;
+            fields.disabled=true;
+            candidates.hidden=true;
+            status.textContent='正在读取…';
+            try {
+                // Reopening the editor must not read an older binding while a save is in flight.
+                if (ctx.sourceSave) await ctx.sourceSave.catch(()=>{});
+                if (!current(seq)) return;
+                const saved=await request(path+'Preference',{signal});
+                if (!current(seq)) return;
+                kind.value=saved.kind;
+                id.value=saved.episodeId ?? '';
+                fields.disabled=saved.locked;
+                status.textContent=saved.locked?'管理员已指定本集弹幕源。':saved.episodeId?'正在使用我的选择。':'正在使用自动匹配。';
+            } catch {
+                if (current(seq)) status.textContent='读取失败，请收起后重试。';
+            }
+        }
+        details.addEventListener('toggle',()=>{
+            if (details.open && displayMode(ctx)==='all') readChoice();
+            else ++revision;
+        });
+        fields.querySelector('[data-source=candidates]').addEventListener('click',async ()=>{
+            const seq=++revision;
+            fields.disabled=true;
+            candidates.hidden=true;
+            status.textContent='正在查找…';
+            try {
+                const result=await request(path+'Candidates',{signal});
+                if (!current(seq)) return;
+                candidates.replaceChildren(new Option('选择候选弹幕源',''));
+                for (const row of result.candidates)
+                    candidates.add(new Option([row.title,row.episodeTitle,row.episodeId].filter(Boolean).join(' · '),row.episodeId));
+                candidates.hidden=!result.candidates.length;
+                status.textContent=result.candidates.length?'选中候选后保存。':sourceLabels[result.status] || '没有找到候选。';
+            } catch {
+                if (current(seq)) status.textContent='查找失败，请重试。';
+            } finally { if (current(seq)) fields.disabled=false; }
+        });
+        candidates.addEventListener('change',()=>{
+            if (candidates.value) {kind.value='dandanplay';id.value=candidates.value;}
+        });
+        async function save(episodeId) {
+            if (fields.disabled) return;
+            const seq=++revision;
+            fields.disabled=true;
+            status.textContent='正在保存…';
+            const write=ctx.sourceSave=request(path+'Preference',{method:'PUT',body:{kind:kind.value,episodeId},signal});
+            try {
+                await write;
+                if (active(ctx)) reloadSource(ctx);
+                if (current(seq)) await readChoice();
+            } catch (error) {
+                if (error.status===409) {
+                    if (active(ctx)) reloadSource(ctx);
+                    if (current(seq)) await readChoice();
+                } else if (current(seq)) {
+                    fields.disabled=false;
+                    status.textContent='保存失败，请重试。';
+                }
+            } finally { if (ctx.sourceSave===write) ctx.sourceSave=undefined; }
+        }
+        fields.querySelector('[data-source=save]').addEventListener('click',()=>{
+            const text=id.value.trim(), value=Number(text);
+            if (!/^\d+$/.test(text) || !Number.isSafeInteger(value) || value<=0) {
+                status.textContent='请输入有效的正整数编号。';id.focus();return;
+            }
+            save(value);
+        });
+        fields.querySelector('[data-source=clear]').addEventListener('click',()=>save(null));
     }
     function setupAppearance(dialog,ctx) {
         const settings=dialog.querySelector('.dmk-settings');
@@ -913,7 +1102,7 @@
                 externalVideo=undefined;
             }
             if (Date.now()-state.lastPolicyAt>30000) readPolicy(state);
-            if (displayMode(state)!=='off' && !state.groupLoading && Date.now()-state.lastGroupAt>15000) loadGroup(state);
+            if (state.groupEnabled && displayMode(state)!=='off' && !state.groupLoading && Date.now()-state.lastGroupAt>15000) loadGroup(state);
             refresh();
             return;
         }
@@ -923,6 +1112,70 @@
             draft:{text:'',color:'#ffffff',mode:'scroll'},feedback:''};
         readPolicy(ctx);
     }
+    // Jellyfin mounts this form in its own viewshow handler before the event bubbles.
+    document.addEventListener('viewshow',event=>{
+        const page=event.target;
+        if (page.id!=='languagePreferencesPage') return;
+        const save=page.querySelector('.settingsContainer form .btnSave');
+        const owner=window.ApiClient?.getCurrentUserId?.();
+        const target=event.detail?.params?.userId;
+        if (!save || !owner || (target && target.replace(/-/g,'').toLowerCase()!==owner.replace(/-/g,'').toLowerCase())
+            || page.querySelector('[data-dmk-account]')) return;
+
+        const section=document.createElement('section');
+        section.dataset.dmkAccount='';
+        section.className='verticalSection verticalSection-extrabottompadding';
+        section.innerHTML=`<h2 class="sectionTitle">弹幕</h2>
+            <div class="checkboxContainer checkboxContainer-withDescription">
+                <label><input is="emby-checkbox" type="checkbox" disabled><span>开启站内弹幕</span></label>
+                <div class="fieldDescription checkboxFieldDescription">观看和发送站内弹幕。此设置按账号同步，更改后立即保存。</div>
+            </div>
+            <span role="status" aria-live="polite"></span>
+            <button is="emby-button" type="button" class="raised" hidden>重新读取</button>`;
+        save.before(section);
+        const input=section.querySelector('input'), status=section.querySelector('[role=status]'), retry=section.querySelector('button');
+        const lifetime=new AbortController(), {signal}=lifetime;
+        let saving=false, revision=0;
+        async function load(message='') {
+            if (saving) return;
+            const read=++revision;
+            input.disabled=true;
+            retry.hidden=true;
+            try {
+                const enabled=await groupPreference(undefined,signal);
+                if (signal.aborted || read!==revision) return;
+                input.checked=enabled;
+                input.disabled=false;
+                status.textContent=message;
+            } catch {
+                if (signal.aborted || read!==revision) return;
+                status.textContent='暂时无法读取账号设置。';
+                retry.hidden=false;
+            }
+        }
+        input.addEventListener('change',async()=>{
+            saving=true;
+            input.disabled=true;
+            try {
+                // A confirmed change should finish saving even if the user leaves this page.
+                await groupPreference(input.checked);
+                if (signal.aborted) return;
+                input.disabled=false;
+                status.textContent='已保存。';
+            } catch {
+                saving=false;
+                if (!signal.aborted) await load('已重新读取服务器上的设置。');
+            } finally { saving=false; }
+        });
+        retry.addEventListener('click',()=>load());
+        window.addEventListener('danmaku-group-preference-changed',()=>load(),{signal});
+        window.addEventListener('focus',()=>load(),{signal});
+        const close=()=>{lifetime.abort();section.remove();};
+        page.addEventListener('viewhide',close,{signal,once:true});
+        page.addEventListener('viewdestroy',close,{signal,once:true});
+        load();
+    });
+
     // The player's normal authenticated reports carry the actual media version and
     // full episode timestamp, including a transcode stream's start offset.
     function reportPath(address) {
@@ -970,5 +1223,6 @@
     window.addEventListener('resize',()=>{refresh();placePanel();});
     window.visualViewport?.addEventListener('resize',placePanel);
     window.addEventListener('danmaku-settings-changed',()=>{if (state) readPolicy(state);});
+    window.addEventListener('danmaku-group-preference-changed',()=>{if (state) readGroupPreference(state);});
     window.addEventListener('pagehide',endPlayback);
 })();

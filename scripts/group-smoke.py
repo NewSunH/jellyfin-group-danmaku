@@ -57,19 +57,23 @@ def wait_for_wizard(admin, expected_name):
     raise RuntimeError("Jellyfin did not finish initializing the setup wizard")
 
 
-def find_movie(admin):
-    options = {"TypeOptions": [{"Type": "Movie", "MetadataFetchers": [], "ImageFetchers": []}],
+def find_media(admin):
+    options = {"TypeOptions": [{"Type": kind, "MetadataFetchers": [], "ImageFetchers": []}
+                               for kind in ("Movie", "Series", "Season", "Episode")],
                "EnableInternetProviders": False, "DisabledSubtitleFetchers": []}
-    params = urlencode({"name": "Danmaku CI", "collectionType": "movies", "paths": "/tmp/danmaku-ci-media",
-                        "refreshLibrary": "false"})
-    admin.call("POST", "/Library/VirtualFolders?" + params, {"LibraryOptions": options}, expected=204)
+    for collection, folder in (("movies", "/tmp/danmaku-ci-media"), ("tvshows", "/tmp/danmaku-ci-episodes")):
+        params = urlencode({"name": "Danmaku CI " + collection, "collectionType": collection, "paths": folder,
+                            "refreshLibrary": "false"})
+        admin.call("POST", "/Library/VirtualFolders?" + params, {"LibraryOptions": options}, expected=204)
     deadline = time.monotonic() + 120
     next_refresh = 0
     while time.monotonic() < deadline:
-        rows = admin.call("GET", "/Items?Recursive=true&IncludeItemTypes=Movie&Fields=MediaSources")["Items"]
-        for item in rows:
-            if item.get("MediaSources") and item["MediaSources"][0].get("RunTimeTicks"):
-                return item["Id"], item["MediaSources"][0]["Id"]
+        rows = admin.call("GET", "/Items?Recursive=true&IncludeItemTypes=Movie,Episode&Fields=MediaSources")["Items"]
+        movies = [r for r in rows if r["Type"] == "Movie" and r.get("MediaSources")
+                  and r["MediaSources"][0].get("RunTimeTicks")]
+        episodes = {r.get("IndexNumber"): r["Id"] for r in rows if r["Type"] == "Episode"}
+        if movies and 1 in episodes and 2 in episodes:
+            return movies[0]["Id"], movies[0]["MediaSources"][0]["Id"], [episodes[1], episodes[2]]
         # Finishing the setup wizard starts a scan of the empty library. A new
         # refresh can be coalesced into that scan; request it again after it exits.
         if time.monotonic() >= next_refresh:
@@ -78,7 +82,7 @@ def find_movie(admin):
                 admin.call("POST", "/Library/Refresh", expected=204)
             next_refresh = time.monotonic() + 8
         time.sleep(1)
-    raise RuntimeError("The generated movie was not indexed with its media source")
+    raise RuntimeError("Jellyfin did not index the generated movie and two episodes")
 
 
 def peer_view(comment):
@@ -101,30 +105,37 @@ def exercise(port, expected_name):
     assert len(match) == 1 and match[0]["Status"] == "Active", "Jellyfin must report an active Danmaku plug-in"
     config = admin.call("GET", "/web/ConfigurationPage?name=Danmaku", raw=True)
     assert all(field in config for field in [b"DanmakuGroupConfig", b"dm-mode", b"dm-provider", b"dm-source-id"])
-    item, source = find_movie(admin)
+    assert b"data-member-editor" not in config
+    item, source, episodes = find_media(admin)
 
-    def create_user(name):
-        password = secrets.token_urlsafe(24)
+    def create_user(name, password):
         user = admin.call("POST", "/Users/New", {"Name": name, "Password": password})
         session = Session(base)
         session.login(name, password)
         return user["Id"], session
 
-    membership = "/Danmaku/Group/MembershipPolicy"
-    assert admin.call("GET", membership) == {"mode": "denylist", "userIds": []}
-    a_id, sender = create_user("sender")
-    outsider_id, outsider = create_user("outsider")
-    members = "/Danmaku/Group/Members"
+    preference = "/Danmaku/Group/Preference"
+    enabled, disabled = {"enabled": True}, {"enabled": False}
+    sender_password = secrets.token_urlsafe(24)
+    a_id, sender = create_user("sender", sender_password)
+    _, outsider = create_user("outsider", secrets.token_urlsafe(24))
+    assert sender.call("GET", preference) == outsider.call("GET", preference) == enabled
+    anonymous = Session(base)
+    anonymous.call("GET", preference, expected=401)
+    anonymous.call("PUT", preference, disabled, expected=401)
+    sender.call("PUT", preference, {}, expected=400)
+    sender.call("PUT", preference, {"enabled": None}, expected=400)
+    admin.call("PUT", "/Danmaku/Group/MembershipPolicy", {"mode": "allowlist", "userIds": []}, expected=404)
+    admin.call("PUT", "/Danmaku/Group/Members", [], expected=404)
+
     comments = f"/Danmaku/Group/Items/{item}/Comments"
     url = comments + "?" + urlencode({"mediaSourceId": source})
     assert sender.call("GET", url) == outsider.call("GET", url) == []
-    Session(base).call("GET", membership, expected=401)
-    outsider.call("GET", membership, expected=403)
-    outsider.call("PUT", membership, {"mode": "denylist", "userIds": []}, expected=403)
-    admin.call("PUT", membership, {"mode": "invalid", "userIds": []}, expected=400)
-    admin.call("PUT", membership, {"mode": "denylist", "userIds": [str(uuid.uuid4())]}, expected=400)
-    admin.call("PUT", membership, {"mode": "denylist", "userIds": [outsider_id]}, expected=204)
-    b_id, reader = create_user("reader")
+    # An extra query parameter cannot change which account owns this operation.
+    outsider.call("PUT", preference + "?" + urlencode({"userId": a_id}), disabled, expected=204)
+    assert outsider.call("GET", preference) == disabled and sender.call("GET", preference) == enabled
+    b_id, reader = create_user("reader", secrets.token_urlsafe(24))
+    assert reader.call("GET", preference) == enabled
     payload = {"id": str(uuid.uuid4()), "positionMs": 1000, "text": "A timed group comment"}
     comment = sender.call("POST", url, payload)
     assert comment["positionMs"] == 1000 and comment["text"] == payload["text"]
@@ -149,29 +160,26 @@ def exercise(port, expected_name):
     assert reader.call("GET", url) == reader_rows
     outsider.call("GET", url, expected=403)
     outsider.call("POST", url, payload, expected=403)
-    Session(base).call("GET", url, expected=401)
-    Session(base).call("POST", url, payload, expected=401)
+    anonymous.call("GET", url, expected=401)
+    anonymous.call("POST", url, payload, expected=401)
     sender.call("GET", comments + "?mediaSourceId=missing", expected=404)
-    reader.call("GET", members, expected=403)
-    effective = {uuid.UUID(i) for i in admin.call("GET", members)}
-    assert uuid.UUID(a_id) in effective and uuid.UUID(b_id) in effective and uuid.UUID(outsider_id) not in effective
-    admin.call("PUT", membership, {"mode": "allowlist", "userIds": []}, expected=204)
-    for session in (admin, sender, outsider):
-        session.call("GET", url, expected=403)
+    sender.call("PUT", preference, disabled, expected=204)
+    second_device = Session(base)
+    second_device.login("sender", sender_password)
+    assert second_device.call("GET", preference) == disabled and reader.call("GET", preference) == enabled
+    second_device.call("GET", url, expected=403)
     sender.call("POST", url, payload, expected=403)
-    admin.call("PUT", membership, {"mode": "allowlist", "userIds": [a_id, b_id]}, expected=204)
     assert reader.call("GET", url) == reader_rows
-    outsider.call("GET", url, expected=403)
+    second_device.call("PUT", preference, enabled, expected=204)
+    assert sender.call("GET", preference) == enabled
+    assert sender.call("GET", url) == sender_rows
+    outsider.call("PUT", preference, enabled, expected=204)
+    assert outsider.call("GET", url) == [peer_view(row) for row in (comment, top, bottom)]
     policy = admin.call("GET", f"/Users/{b_id}")["Policy"]
     policy.update(EnableAllFolders=False, EnabledFolders=[], BlockedMediaFolders=[])
     admin.call("POST", f"/Users/{b_id}/Policy", policy, expected=204)
     reader.call("GET", url, expected=404)
     reader.call("POST", url, payload, expected=404)
-    admin.call("PUT", members, [a_id], expected=204)
-    saved = admin.call("GET", membership)
-    assert saved["mode"] == "allowlist" and [uuid.UUID(id_) for id_ in saved["userIds"]] == [uuid.UUID(a_id)]
-    reader.call("GET", url, expected=403)
-    assert sender.call("GET", url) == sender_rows
     settings = "/Danmaku/Settings"
     assert sender.call("GET", settings) == {"mode": "all"}
     sender.call("PUT", settings, {"mode": "off"}, expected=403)
@@ -179,12 +187,14 @@ def exercise(port, expected_name):
     admin.call("PUT", settings, {"mode": "internal"}, expected=204)
     assert sender.call("GET", url) == sender_rows
     admin.call("PUT", settings, {"mode": "off"}, expected=204)
+    assert sender.call("GET", preference) == enabled
     sender.call("GET", url, expected=403)
     sender.call("POST", url, payload, expected=403)
     admin.call("PUT", settings, {"mode": "all"}, expected=204)
+    assert sender.call("GET", url) == sender_rows
     check = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tests/Sources/check.py"))
-    check["check_sources"](admin, sender, outsider, item)
-    print("Verified membership, library access, styled comments, per-viewer ownership and idempotent replay.")
+    check["check_sources"](admin, sender, outsider, reader, second_device, item, episodes)
+    print("Verified per-account preferences across sessions, library access, styled comments and idempotent replay.")
 
 
 if __name__ == "__main__":

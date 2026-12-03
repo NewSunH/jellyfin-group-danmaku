@@ -28,9 +28,9 @@ public sealed class SourceController(SourceStore store, SourceResolver resolver,
             episode?.IndexNumberEnd is int end && end != episode.IndexNumber);
     }
 
-    private Video? VisibleItem(Guid id)
+    private Video? VisibleItem(Guid id, out Guid userId)
     {
-        if (!Guid.TryParse(User.FindFirst("Jellyfin-UserId")?.Value, out var userId) || users.GetUserById(userId) is not { } user)
+        if (!Guid.TryParse(User.FindFirst("Jellyfin-UserId")?.Value, out userId) || users.GetUserById(userId) is not { } user)
             return null;
         return library.GetItemById<Video>(id, user);
     }
@@ -52,7 +52,7 @@ public sealed class SourceController(SourceStore store, SourceResolver resolver,
     [Authorize(Policy = Policies.RequiresElevation)]
     public IActionResult GetOverride(Guid itemId)
     {
-        if (VisibleItem(itemId) is null) return NotFound();
+        if (VisibleItem(itemId, out _) is null) return NotFound();
         var value = store.Read(itemId).Override;
         return Ok(new { episodeId = value.EpisodeId, kind = value.Kind });
     }
@@ -61,18 +61,34 @@ public sealed class SourceController(SourceStore store, SourceResolver resolver,
     [Authorize(Policy = Policies.RequiresElevation)]
     public IActionResult SetOverride(Guid itemId, [FromBody] SourceOverride value)
     {
-        if (VisibleItem(itemId) is null) return NotFound();
-        if (value.EpisodeId is <= 0 or > 9007199254740991L || value.Kind is not ("dandanplay" or "bilibili"))
+        if (VisibleItem(itemId, out _) is null) return NotFound();
+        if (!value.IsValid())
             return BadRequest("源类型或编号无效。");
         store.UpdateOverride(itemId, value);
         return NoContent();
     }
 
+    [HttpGet("Items/{itemId:guid}/Preference")]
+    public IActionResult GetPreference(Guid itemId)
+    {
+        if (VisibleItem(itemId, out var userId) is null) return NotFound();
+        var source = store.ReadForUser(itemId, userId);
+        return Ok(new { locked = source.Binding == "admin", kind = source.Override.Kind, episodeId = source.Override.EpisodeId });
+    }
+
+    [HttpPut("Items/{itemId:guid}/Preference")]
+    public IActionResult SetPreference(Guid itemId, [FromBody] SourceOverride value)
+    {
+        if (VisibleItem(itemId, out var userId) is null) return NotFound();
+        if (settings.Mode != "all") return Forbid();
+        if (!value.IsValid()) return BadRequest("源类型或编号无效。");
+        return store.TrySetForUser(itemId, userId, value) ? NoContent() : Conflict("管理员已指定本集弹幕源。");
+    }
+
     [HttpGet("Items/{itemId:guid}/Candidates")]
-    [Authorize(Policy = Policies.RequiresElevation)]
     public async Task<IActionResult> GetCandidates(Guid itemId, CancellationToken ct)
     {
-        if (VisibleItem(itemId) is not { } item) return NotFound();
+        if (VisibleItem(itemId, out _) is not { } item) return NotFound();
         if (settings.Mode != "all") return Ok(new { status = "disabled", candidates = Array.Empty<Candidate>() });
         var match = await resolver.Candidates(Metadata(item), store.Read(itemId).Provider, ct).ConfigureAwait(false);
         return Ok(new { status = match.Status, candidates = match.Candidates });
@@ -82,9 +98,11 @@ public sealed class SourceController(SourceStore store, SourceResolver resolver,
     public async Task<IActionResult> GetComments(Guid itemId, CancellationToken ct, [FromQuery] int chConvert = 0)
     {
         if (chConvert is < 0 or > 2) return BadRequest("简繁转换参数应为 0、1 或 2。");
-        if (VisibleItem(itemId) is not { } item) return NotFound();
+        if (VisibleItem(itemId, out var userId) is not { } item) return NotFound();
         if (settings.Mode != "all") return Ok(new CommentsResult("disabled"));
-        var result = await resolver.Comments(itemId, Metadata(item), store.Read(itemId), ct, chConvert).ConfigureAwait(false);
-        return Ok(settings.Mode == "all" ? result : new CommentsResult("disabled"));
+        var source = store.ReadForUser(itemId, userId);
+        var result = await resolver.Comments(itemId, Metadata(item), source, ct, chConvert).ConfigureAwait(false);
+        if (settings.Mode != "all") return Ok(new CommentsResult("disabled"));
+        return Ok(result with { Binding = source.Binding, Status = result.Status == "manual" && source.Binding == "personal" ? "personal" : result.Status });
     }
 }

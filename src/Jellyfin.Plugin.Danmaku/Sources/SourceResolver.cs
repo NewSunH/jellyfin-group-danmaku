@@ -18,6 +18,7 @@ public sealed record CommentsResult([property:JsonPropertyName("status")] string
     [property:JsonIgnore] IReadOnlyList<SourceComment>? Rows = null)
 {
     [JsonPropertyName("comments")] public IReadOnlyList<SourceComment> Comments => Rows ?? [];
+    [JsonPropertyName("binding")] public string Binding { get; init; } = "auto";
 }
 
 public sealed class SourceResolver : IDisposable
@@ -36,7 +37,7 @@ public sealed class SourceResolver : IDisposable
     public async Task<CommentsResult> Comments(Guid itemId, TitleMetadata item, SourceSnapshot config, CancellationToken ct, int chConvert = 0)
     {
         // New metadata and admin edits bypass old results, including old negative matches.
-        var key = (itemId, item, config.Revision, chConvert);
+        var key = (itemId, item, config.Revision, config.Override, chConvert);
         if (cache.TryGetValue(key, out CommentsResult? hit)) return hit!;
         var gate = locks[(int)((uint)itemId.GetHashCode() % locks.Length)];
         await gate.WaitAsync(ct).ConfigureAwait(false);

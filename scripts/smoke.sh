@@ -29,6 +29,11 @@ base="http://127.0.0.1:${port##*:}"
 "$engine" exec "$container" mkdir -p /tmp/danmaku-ci-media
 "$engine" exec "$container" /usr/lib/jellyfin-ffmpeg/ffmpeg -hide_banner -loglevel error \
     -f lavfi -i 'color=c=black:s=160x90:r=10:d=4' -c:v mpeg4 -threads 1 '/tmp/danmaku-ci-media/Danmaku CI (2025).mkv'
+season='/tmp/danmaku-ci-episodes/Danmaku CI/Season 01'
+"$engine" exec "$container" mkdir -p "$season"
+for episode in 01 02; do
+    "$engine" exec "$container" cp '/tmp/danmaku-ci-media/Danmaku CI (2025).mkv' "$season/Danmaku CI - S01E$episode.mkv"
+done
 python3 scripts/group-smoke.py "${port##*:}" "$hostname"
 curl --fail --silent --show-error --retry 60 --retry-all-errors --retry-delay 2 \
     --max-time 3 --retry-max-time 150 "$base/System/Info/Public" -o "$work/server.json"

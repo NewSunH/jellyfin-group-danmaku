@@ -46,6 +46,9 @@ window.ApiClient = {accessToken: () => 'test', getCurrentUserId: () => 'member',
 window.JellyfinDanmakuRenderer = {clear() {}, draw() {}};
 const posts = [], peer = {id:'peer', text:'Legacy peer', positionMs:22000, isMine:false};
 let serverRows = [peer], nextRead, groupReads = 0, siteMode = 'internal', failPolicyOnce = false;
+let groupEnabled=true, failSave=false, locked=false, sourceChoice=null, forceConflict=false, xmlReads=0;
+let nextAccountRead, nextExternalRead, delayedSourceWrite;
+const sourceWrites=[];
 function deferred() {
     let resolve, reject;
     const promise = new Promise((ok, fail) => { resolve = ok; reject = fail; });
@@ -59,6 +62,44 @@ window.fetch = (input, options = {}) => {
             return Promise.resolve(new Response('',{status:503}));
         }
         return Promise.resolve(Response.json({mode:siteMode}));
+    }
+    if (path==='/Danmaku/Group/Preference') {
+        if (options.method==='PUT') {
+            if (failSave) {failSave=false;return Promise.resolve(new Response('',{status:503}));}
+            groupEnabled=JSON.parse(options.body).enabled;
+            return Promise.resolve(new Response(null,{status:204}));
+        }
+        if (nextAccountRead) {const read=nextAccountRead;nextAccountRead=undefined;return read.promise;}
+        return Promise.resolve(Response.json({enabled:groupEnabled}));
+    }
+    if (path.startsWith('/Danmaku/Sources/Items/')) {
+        if (path.endsWith('/Candidates'))
+            return Promise.resolve(Response.json({status:'matched',candidates:[{episodeId:91,title:'Show',episodeTitle:'Pilot'}]}));
+        if (path.endsWith('/Preference')) {
+            if (options.method==='PUT') {
+                if (forceConflict) {forceConflict=false;locked=true;}
+                if (locked) return Promise.resolve(new Response('',{status:409}));
+                const body=JSON.parse(options.body);
+                sourceWrites.push(body);
+                if (delayedSourceWrite) {
+                    const delay=delayedSourceWrite;delayedSourceWrite=undefined;
+                    return delay.promise.then(()=>{sourceChoice=body;return new Response(null,{status:204});});
+                }
+                sourceChoice=body.episodeId ? body : null;
+                return Promise.resolve(new Response(null,{status:204}));
+            }
+            return Promise.resolve(Response.json(locked ? {locked,kind:'bilibili',episodeId:123} :
+                {locked,kind:'dandanplay',episodeId:null,...sourceChoice}));
+        }
+        if (path.endsWith('/Comments')) {
+            if (nextExternalRead) {const read=nextExternalRead;nextExternalRead=undefined;return read.promise;}
+            return Promise.resolve(Response.json({binding:locked?'admin':sourceChoice?'personal':'auto',
+                status:'empty',comments:[]}));
+        }
+    }
+    if (path.endsWith('/raw')) {
+        xmlReads++;
+        return Promise.resolve(new Response('<i></i>'));
     }
     if (path.endsWith('/Comments')) {
         if (options.method === 'POST') {
@@ -145,6 +186,125 @@ function openComposer() {
     if (!document.querySelector('#danmakuPanel[open]')) document.querySelector('#danmakuControl').click();
     return document.querySelector('.dmk-composer');
 }
+async function checkPersonalSettingsPage() {
+    const page=document.createElement('div');
+    page.id='languagePreferencesPage';
+    page.innerHTML='<div class="settingsContainer"><form><button class="btnSave">Save</button></form></div>';
+    document.body.append(page);
+    const show=userId=>page.dispatchEvent(new CustomEvent('viewshow',{bubbles:true,detail:{params:{userId}}}));
+    const checkbox=()=>page.querySelector('[data-dmk-account] input');
+    show('another-user');
+    check(!checkbox(),'own preference appeared while editing a different account');
+    show('member');
+    await until(()=>checkbox()?.checked && !checkbox().disabled,'personal settings could not load before playback');
+    checkbox().click();
+    await until(()=>!groupEnabled && !checkbox().disabled,'personal settings failed to disable site comments');
+    page.dispatchEvent(new Event('viewhide'));
+    show('member');
+    await until(()=>checkbox() && !checkbox().disabled,'could not reopen personal settings');
+    check(!checkbox().checked,'account opt-out was lost on reopening the settings page');
+    checkbox().click();
+    await until(()=>groupEnabled && !checkbox().disabled,'personal settings failed to restore site comments');
+    page.dispatchEvent(new Event('viewdestroy'));
+    page.remove();
+}
+async function checkAccountPreference() {
+    const form=openComposer(), dialog=form.closest('dialog'), toggle=dialog.querySelector('#dmk-group-enabled');
+    await until(()=>toggle.checked && !form.hidden,'account choice not initialized');
+    const old=nextRead=deferred();
+    await report(true);
+    toggle.click();
+    await until(()=>!groupEnabled && !toggle.checked && form.hidden,'account opt-out did not hide the composer');
+    old.resolve(Response.json([peer]));
+    const reads=groupReads;
+    await report(true);
+    await wait(30);
+    check(groupReads===reads && !document.querySelector('.dmk-group-comment'),'opt-out still polls or displays site comments');
+    dialog.querySelector('button[data-mode=off]').click();
+    check(!toggle.disabled && toggle.getBoundingClientRect().width>0,'account setting hidden in device off mode');
+    failSave=true;
+    toggle.click();
+    await until(()=>dialog.querySelector('.dmk-account-status').textContent.includes('重试'),'failed account preference save was hidden');
+    check(!toggle.checked && !groupEnabled,'failed save changed the account choice');
+    toggle.click();
+    await until(()=>groupEnabled && toggle.checked,'could not opt back in');
+    check(form.hidden && groupReads===reads,'account opt-in overrode the device display mode');
+    dialog.querySelector('button[data-mode=internal]').click();
+    await until(()=>!form.hidden,'enabling the display did not reload group comments');
+    groupEnabled=false;
+    window.dispatchEvent(new Event('danmaku-group-preference-changed'));
+    await until(()=>!toggle.checked && form.hidden,'account switch from another settings view was ignored');
+    groupEnabled=true;
+    window.dispatchEvent(new Event('danmaku-group-preference-changed'));
+    await until(()=>toggle.checked && !form.hidden,'restoring the server setting did not reload group comments');
+}
+async function checkSourceChoice() {
+    const dialog=openComposer().closest('dialog'), choice=dialog.querySelector('.dmk-source-choice');
+    const fields=choice.querySelector('fieldset'), id=choice.querySelector('.dmk-episode-id'), kind=choice.querySelector('.dmk-kind');
+    check(choice.hidden,'external binding editor shown in internal mode');
+    siteMode='all';
+    window.dispatchEvent(new Event('danmaku-settings-changed'));
+    const all=dialog.querySelector('button[data-mode=all]');
+    await until(()=>!all.hidden,'external display mode missing');
+    all.click();
+    await until(()=>!choice.hidden && xmlReads>0,'automatic binding did not try the XML fallback');
+    const baseline=xmlReads;
+    choice.open=true;
+    await until(()=>!fields.disabled,'per-item source was not loaded');
+    fields.querySelector('[data-source=candidates]').click();
+    const candidates=fields.querySelector('.dmk-candidates');
+    await until(()=>!candidates.hidden,'candidate picker not populated');
+    candidates.value='91';
+    candidates.dispatchEvent(new Event('change'));
+    check(kind.value==='dandanplay' && id.value==='91','candidate choice did not select the compatible service');
+    fields.querySelector('[data-source=save]').click();
+    await until(()=>!fields.disabled && sourceWrites.length===1,'candidate not saved');
+    check(sourceChoice.kind==='dandanplay' && sourceChoice.episodeId===91 && xmlReads===baseline,'empty personal binding leaked XML');
+    kind.value='bilibili';id.value='62';
+    const delay=delayedSourceWrite=deferred();
+    fields.querySelector('[data-source=save]').click();
+    choice.open=false;await wait(30);
+    choice.open=true;await wait(30);
+    check(fields.disabled,'reopening the source editor ignored the ongoing save');
+    delay.resolve();
+    await until(()=>!fields.disabled && id.value==='62' && sourceWrites.length===2,'manual CID not saved after reopening');
+    check(sourceChoice.kind==='bilibili' && sourceChoice.episodeId===62,'wrong CID saved');
+    fields.querySelector('[data-source=clear]').click();
+    await until(()=>!fields.disabled && !sourceChoice && xmlReads>baseline,'reset did not restore automatic lookup');
+    const afterReset=xmlReads;
+    forceConflict=true;id.value='87';
+    fields.querySelector('[data-source=save]').click();
+    await until(()=>fields.disabled && id.value==='123' && choice.querySelector('output').textContent.includes('管理员'),
+        'administrative lock was not displayed after a save conflict');
+    check(xmlReads===afterReset && sourceWrites.length===3,'admin source leaked XML or was overwritten');
+    dialog.querySelector('button[data-mode=internal]').click();
+    check(choice.hidden,'external source editor should be hidden again');
+    siteMode='internal';
+    window.dispatchEvent(new Event('danmaku-settings-changed'));
+    await until(()=>all.hidden,'site policy not restored');
+}
+async function checkSwitchItem() {
+    const oldDialog=openComposer().closest('dialog');
+    siteMode='all';
+    window.dispatchEvent(new Event('danmaku-settings-changed'));
+    const all=oldDialog.querySelector('[data-mode=all]');
+    await until(()=>!all.hidden,'all mode unavailable for next-item test');
+    const staleSource=nextExternalRead=deferred();
+    all.click();
+    const stalePreference=nextAccountRead=deferred();
+    window.dispatchEvent(new Event('danmaku-group-preference-changed'));
+    await until(()=>!nextExternalRead && !nextAccountRead,'late responses were not in flight');
+    await fetch('/Sessions/Playing',{method:'POST',body:JSON.stringify({ItemId:'c'.repeat(32),
+        MediaSourceId:source,PlaySessionId:'another-session',PlayMethod:'DirectPlay',PositionTicks:0})});
+    await until(()=>document.querySelector('#danmakuControl'),'new item did not initialize');
+    const form=openComposer(), dialog=form.closest('dialog');
+    await until(()=>!form.hidden && dialog.querySelector('.dmk-source').textContent,'next episode choices did not initialize');
+    staleSource.resolve(Response.json({binding:'personal',status:'personal',sourceTitle:'Previous episode',comments:[]}));
+    stalePreference.resolve(Response.json({enabled:false}));
+    await wait(40);
+    check(!form.hidden && dialog.querySelector('#dmk-group-enabled').checked &&
+        !dialog.querySelector('.dmk-source').textContent.includes('Previous episode'),'late result affected the next episode');
+}
 function writeDraft(form,text) {
     const input=form.querySelector('#dmk-message');
     input.focus();input.value=text;
@@ -179,9 +339,12 @@ function inVideo(node) {
 <script src="/groups.js"></script>
 <script>
 (async () => {
+    await checkPersonalSettingsPage();
     await report();
     await checkControlLifecycle();
     await checkControlLayout();
+    await checkAccountPreference();
+    await checkSourceChoice();
     const form=openComposer();
     await until(()=>!form.hidden,'member composer missing');
     writeDraft(form,'Pinned to the top');
@@ -312,6 +475,7 @@ function inVideo(node) {
     const restored=entries(second.body.text)[0];
     checkGroupText(restored);
     check(getComputedStyle(restored).color==='rgb(18, 52, 86)','new session did not restore the custom color');
+    await checkSwitchItem();
     return {passed:true};
 })().catch(error=>({error:error.message})).then(result=>nativeFetch('/result',{method:'POST',body:JSON.stringify(result)}));
 </script>

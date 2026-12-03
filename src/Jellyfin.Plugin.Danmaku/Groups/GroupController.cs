@@ -1,6 +1,5 @@
 using System.ComponentModel.DataAnnotations;
 using System.Text.Json.Serialization;
-using MediaBrowser.Common.Api;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Dto;
@@ -13,38 +12,26 @@ namespace Jellyfin.Plugin.Danmaku.Groups;
 [Authorize]
 [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
 [Route("Danmaku/Group")]
-public sealed class GroupController(GroupStore store, IUserManager users, ILibraryManager library, IMediaSourceManager sources, DanmakuSettingsStore settings) : ControllerBase
+public sealed class GroupController(GroupStore store, DanmakuUserPreferences preferences, IUserManager users, ILibraryManager library, IMediaSourceManager sources, DanmakuSettingsStore settings) : ControllerBase
 {
-    [HttpGet("Members")]
-    [Authorize(Policy = Policies.RequiresElevation)]
-    public ActionResult<Guid[]> GetMembers()
+    [HttpGet("Preference")]
+    public ActionResult<GroupPreference> GetPreference()
     {
-        var policy = store.GetPolicy();
-        return policy.Mode == GroupMembershipPolicy.Allowlist
-            ? policy.UserIds
-            : users.GetUsersIds().Except(policy.UserIds).Order().ToArray();
+        if (!TryGetViewer(out var viewer)) return Forbid();
+        return new GroupPreference(preferences.IsEnabled(viewer));
     }
 
-    [HttpPut("Members")]
-    [Authorize(Policy = Policies.RequiresElevation)]
-    public IActionResult SetMembers([FromBody] Guid[] userIds)
-        => SetMembershipPolicy(new GroupMembershipPolicy(GroupMembershipPolicy.Allowlist, userIds));
-
-    [HttpGet("MembershipPolicy")]
-    [Authorize(Policy = Policies.RequiresElevation)]
-    public ActionResult<GroupMembershipPolicy> GetMembershipPolicy() => store.GetPolicy();
-
-    [HttpPut("MembershipPolicy")]
-    [Authorize(Policy = Policies.RequiresElevation)]
-    public IActionResult SetMembershipPolicy([FromBody] GroupMembershipPolicy policy)
+    [HttpPut("Preference")]
+    public IActionResult SetPreference([FromBody] SetGroupPreference request)
     {
-        if (policy.Mode is not (GroupMembershipPolicy.Allowlist or GroupMembershipPolicy.Denylist) || policy.UserIds is null)
-            return BadRequest("Expected a membership mode and a list of user ids.");
-        if (policy.UserIds.Distinct().Any(id => id == Guid.Empty || users.GetUserById(id) is null))
-            return BadRequest("Unknown Jellyfin user.");
-        store.SetPolicy(policy);
+        if (!TryGetViewer(out var viewer)) return Forbid();
+        preferences.SetEnabled(viewer, request.Enabled!.Value);
         return NoContent();
     }
+
+    private bool TryGetViewer(out Guid viewer)
+        => Guid.TryParse(User.FindFirst("Jellyfin-UserId")?.Value, out viewer)
+            && viewer != Guid.Empty && users.GetUserById(viewer) is not null;
 
     [HttpGet("Items/{itemId:guid}/Comments")]
     public IActionResult GetComments(Guid itemId, [FromQuery, Required] string mediaSourceId)
@@ -75,7 +62,7 @@ public sealed class GroupController(GroupStore store, IUserManager users, ILibra
         source = null;
         // Jellyfin's authentication handler sets this claim for a signed-in user.
         if (!Guid.TryParse(User.FindFirst("Jellyfin-UserId")?.Value, out author) || author == Guid.Empty
-            || settings.Mode == "off" || !store.Includes(author)) return Forbid();
+            || settings.Mode == "off") return Forbid();
         var user = users.GetUserById(author);
         if (user is null) return Forbid();
         var video = library.GetItemById<Video>(itemId, user);
@@ -97,6 +84,9 @@ public sealed class GroupController(GroupStore store, IUserManager users, ILibra
             isMine ? comment.RequestId : null);
     }
 }
+
+public sealed record GroupPreference([property: JsonPropertyName("enabled")] bool Enabled);
+public sealed record SetGroupPreference([Required] bool? Enabled);
 
 public sealed record NewGroupComment(Guid Id, long PositionMs, string Text,
     [Required, RegularExpression(@"\A#[0-9A-Fa-f]{6}\z")] string Color = GroupComment.DefaultColor,
