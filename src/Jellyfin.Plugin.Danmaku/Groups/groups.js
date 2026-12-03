@@ -16,6 +16,9 @@
     };
     let state;
     let controls;
+    let controlScope;
+    const activeVideoView = '[data-type="video-osd"]:not(.hide):not([hidden])';
+    const controlObserver = new MutationObserver(() => syncControls());
     let panel;
     let groupLayer;
     let externalVideo;
@@ -194,12 +197,15 @@
         clearGroup();
     }
     function removeControls() {
+        controlObserver.disconnect();
+        controlScope = undefined;
         panel?.close();
         panel?.remove();
         controls?.remove();
         panel = controls = undefined;
     }
     function endPlayback() {
+        clearTimeout(state?.policyRetry);
         state?.lifetime.abort();
         state?.groupRequest?.abort();
         state?.sourceRequest?.abort();
@@ -212,21 +218,30 @@
 
     async function readPolicy(ctx) {
         if (ctx.policyPending) return;
+        clearTimeout(ctx.policyRetry);
         ctx.policyPending = true;
         ctx.lastPolicyAt = Date.now();
         try {
             const result = await request('Danmaku/Settings', {signal:ctx.lifetime.signal});
             if (!active(ctx)) return;
+            ctx.retryDelay = 0;
             const next = modes.includes(result.mode) ? result.mode : 'off';
             if (next !== ctx.policy) {
                 ctx.policy = next;
                 // A policy change may also change membership or the configured source.
                 applyMode(ctx,true);
             }
-        } catch {
+        } catch (error) {
             if (active(ctx)) {
-                ctx.policy = 'off';
-                applyMode(ctx,true);
+                if (ctx.policy !== undefined) {
+                    ctx.policy = undefined;
+                    applyMode(ctx,true);
+                }
+                if (!error.status || error.status === 408 || error.status === 429 || error.status >= 500) {
+                    // A paused player may send no further progress reports.
+                    ctx.retryDelay = Math.min(30000, (ctx.retryDelay || 500) * 2);
+                    ctx.policyRetry = setTimeout(() => readPolicy(ctx), ctx.retryDelay);
+                }
             }
         } finally {
             ctx.policyPending = false;
@@ -298,7 +313,7 @@
     }
     function applyMode(ctx, reset=false) {
         const mode = displayMode(ctx);
-        if (ctx.policy==='off') removeControls();
+        if (!ctx.policy || ctx.policy==='off') removeControls();
         if (reset || mode==='off') {
             ctx.groupRequest?.abort(); ctx.groupRequest=undefined;
             ctx.comments=[]; ctx.member=undefined; ctx.groupError=false;
@@ -446,8 +461,30 @@
         anchor.after(controls);
     }
 
+    function syncControls(view) {
+        if (!state?.policy || state.policy === 'off') return;
+        view ??= controlScope?.isConnected && controlScope.matches(activeVideoView)
+            ? controlScope : document.querySelector(activeVideoView);
+        // Jellyfin caches old views. Watch the current toolbar for replacement,
+        // and its page container for a new view, even while the video is paused.
+        const scope = view || document.querySelector('.mainAnimatedPages') || document.body;
+        if (controlScope !== scope) {
+            controlObserver.disconnect();
+            controlScope = scope;
+            controlObserver.observe(scope, {childList:true, subtree:Boolean(view)});
+            if (view?.parentElement) controlObserver.observe(view.parentElement, {childList:true});
+        }
+        const anchor = view?.querySelector('.videoOsdBottom .btnPause');
+        if (!anchor) controls?.remove();
+        else if (!controls) createControls(anchor);
+        else if (anchor.nextElementSibling !== controls) {
+            anchor.after(controls);
+            placePanel();
+        }
+    }
+
     function openPanel() {
-        if (panel?.open || !state || state.policy==='off') return;
+        if (panel?.open || !state?.policy || state.policy==='off') return;
         const ctx = state;
         const dialog = panel = document.createElement('dialog');
         dialog.id='danmakuPanel';
@@ -691,9 +728,7 @@
     function refresh() {
         const ctx=state, player=video();
         if (!ctx || !ctx.policy || ctx.policy==='off' || !player || player.ended) return;
-        const anchor=document.querySelector('div[data-type="video-osd"]:not(.hide) .btnPause, .videoOsdBottom .btnPause, .btnPause');
-        if (anchor && !controls?.isConnected) createControls(anchor);
-        else if (anchor && anchor.parentElement!==controls.parentElement) anchor.after(controls);
+        if (!controls?.isConnected || !controls.closest(activeVideoView)) syncControls();
         const mode=displayMode(ctx);
         if (mode==='off') return;
         const rect=player.getBoundingClientRect();
@@ -888,13 +923,16 @@
         if (match && typeof body === 'string') parseReport(body, match);
         return originalSend.apply(this, arguments);
     };
-    for (const name of ['timeupdate','playing','pause','seeked','ratechange','resize']) {
+    for (const name of ['loadedmetadata','timeupdate','playing','pause','seeked','ratechange','resize']) {
         document.addEventListener(name,e=>{
             if (!(e.target instanceof HTMLVideoElement)) return;
             refresh();
             if (panel?.open && state) updateSendTime(state,panel.querySelector('form'));
         },true);
     }
+    document.addEventListener('viewshow',e=>{
+        if (e.target.matches?.(activeVideoView) && video()) syncControls(e.target);
+    });
     document.addEventListener('ended',e=>{if (e.target===video()) endPlayback();},true);
     document.addEventListener('fullscreenchange',()=>{releaseGraphics();refresh();placePanel();});
     window.addEventListener('resize',()=>{refresh();placePanel();});

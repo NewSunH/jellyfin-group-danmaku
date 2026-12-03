@@ -48,7 +48,7 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server, tempfile.TemporaryDirector
             server.handle_request()
         if server.result != {"passed": True}:
             raise SystemExit(f"Firefox player test failed: {server.result or 'no result received'}")
-        print("Firefox verified submission time, formats, local display, retries and refresh races.")
+        print("Firefox verified control mounting, policy recovery, submission time, formats, retries and refresh races.")
     finally:
         browser.terminate()
         try:
