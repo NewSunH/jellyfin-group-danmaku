@@ -36,6 +36,8 @@ CI 从 ZIP 安装插件，启动目标版本的官方 Jellyfin 镜像，检查�
 
 每天 04:37 UTC（新加坡时间 12:37），Actions 向 Jellyfin 官方 GitHub 查询最新非预发布版本。有新版本时，工作流更新 NuGet 和官方容器的版本，在新镜像中运行兼容性测试。通过后，将改动推到版本分支并打开含比较链接的 Issue。维护者可检查播放体验后合并，更新插件版本，推送匹配的 `vX.Y.Z.W` 标签发布。发布工作流重新验证并生成带校验值的 ZIP 和安装清单。可以在 Actions 中手动运行稳定版检查。[稳定版跟踪](.github/workflows/stable.yml) · [发布工作流](.github/workflows/release.yml)
 
+GitHub 会暂停连续 60 天没有仓库活动的公开仓库定时工作流。项目长期闲置后，可在 Actions 的 **Track Jellyfin stable** 页面重新启用并手动执行一次。[GitHub 定时工作流说明](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/disable-and-enable-workflows)
+
 ## 搭建隔离测试实例
 
 仓库提供 rootless Podman Quadlet 模板。先创建当前用户的目录，再安装用户服务：

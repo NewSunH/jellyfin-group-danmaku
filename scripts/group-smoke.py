@@ -59,14 +59,22 @@ def find_movie(admin):
     options = {"TypeOptions": [{"Type": "Movie", "MetadataFetchers": [], "ImageFetchers": []}],
                "EnableInternetProviders": False, "DisabledSubtitleFetchers": []}
     params = urlencode({"name": "Danmaku CI", "collectionType": "movies", "paths": "/tmp/danmaku-ci-media",
-                        "refreshLibrary": "true"})
+                        "refreshLibrary": "false"})
     admin.call("POST", "/Library/VirtualFolders?" + params, {"LibraryOptions": options}, expected=204)
     deadline = time.monotonic() + 120
+    next_refresh = 0
     while time.monotonic() < deadline:
         rows = admin.call("GET", "/Items?Recursive=true&IncludeItemTypes=Movie&Fields=MediaSources")["Items"]
         for item in rows:
             if item.get("MediaSources") and item["MediaSources"][0].get("RunTimeTicks"):
                 return item["Id"], item["MediaSources"][0]["Id"]
+        # Finishing the setup wizard starts a scan of the empty library. A new
+        # refresh can be coalesced into that scan; request it again after it exits.
+        if time.monotonic() >= next_refresh:
+            tasks = admin.call("GET", "/ScheduledTasks")
+            if not any(t.get("Key") == "RefreshLibrary" and t["State"] != "Idle" for t in tasks):
+                admin.call("POST", "/Library/Refresh", expected=204)
+            next_refresh = time.monotonic() + 8
         time.sleep(1)
     raise RuntimeError("The generated movie was not indexed with its media source")
 
