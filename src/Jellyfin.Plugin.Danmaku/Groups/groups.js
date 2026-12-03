@@ -395,6 +395,7 @@
 #danmakuControl {display:inline-flex;align-items:center;justify-content:center;gap:.35em;border:0;color:inherit;background:transparent;cursor:pointer;font:inherit;font-size:clamp(.85rem,1.3vw,1.05rem);padding:.55em .7em;border-radius:.5em;white-space:nowrap;vertical-align:middle}
 #danmakuControl:hover,#danmakuControl:focus-visible,#danmakuControl[aria-expanded=true]{background:rgba(255,255,255,.15)}
 #danmakuControl::before{content:"";width:1.15em;height:.85em;border:1.5px solid currentColor;border-radius:.23em;background:linear-gradient(currentColor,currentColor) 25% 33% / 45% 1.5px no-repeat,linear-gradient(currentColor,currentColor) 74% 69% / 47% 1.5px no-repeat}
+@media(max-width:50em){#danmakuControl{min-width:2.5rem;min-height:2.5rem;padding:.4em}#danmakuControl .dmk-control-label{display:none}}
 #danmakuPanel{position:fixed;inset:auto;box-sizing:border-box;width:min(24.5rem,calc(100vw - 1.25rem));max-height:calc(100dvh - 1.25rem);margin:0;padding:0;border:1px solid #3d4757;border-radius:1.1rem;background:#18202c;color:#eff4fa;box-shadow:0 14px 50px #0009;color-scheme:dark;font:400 15px/1.45 system-ui,-apple-system,"Noto Sans CJK SC",sans-serif;overflow:auto;overscroll-behavior:contain}
 #danmakuPanel::backdrop{background:rgba(6,10,18,.28)}
 #danmakuPanel [hidden]{display:none!important}
@@ -447,18 +448,20 @@
 `;
         document.head.append(style);
     }
-    function createControls(anchor) {
+    function createControls() {
         installStyle();
         controls = document.createElement('button');
         controls.id='danmakuControl';
         controls.type='button';
-        controls.textContent='弹幕';
+        const label=document.createElement('span');
+        label.className='dmk-control-label';
+        label.textContent='弹幕';
+        controls.append(label);
         controls.title='弹幕显示与发送';
         controls.setAttribute('aria-label','弹幕显示与发送');
         controls.setAttribute('aria-haspopup','dialog');
         controls.setAttribute('aria-expanded','false');
         controls.addEventListener('click',openPanel);
-        anchor.after(controls);
     }
 
     function syncControls(view) {
@@ -474,11 +477,14 @@
             controlObserver.observe(scope, {childList:true, subtree:Boolean(view)});
             if (view?.parentElement) controlObserver.observe(view.parentElement, {childList:true});
         }
-        const anchor = view?.querySelector('.videoOsdBottom .btnPause');
-        if (!anchor) controls?.remove();
-        else if (!controls) createControls(anchor);
-        else if (anchor.nextElementSibling !== controls) {
-            anchor.after(controls);
+        const anchor = view?.querySelector('.videoOsdBottom .buttons > :is(.btnSubtitles, .btnAudio, .btnVideoOsdSettings)');
+        if (!anchor) {
+            controls?.remove();
+            return;
+        }
+        if (!controls) createControls();
+        if (anchor.previousElementSibling !== controls) {
+            anchor.before(controls);
             placePanel();
         }
     }

@@ -36,19 +36,18 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-with HTTPServer(("127.0.0.1", 0), Handler) as server, tempfile.TemporaryDirectory() as profile:
-    server.timeout = 0.5
+def check_layout(server, layout, width, profile):
     server.result = None
-    address = f"http://127.0.0.1:{server.server_port}/"
-    browser = subprocess.Popen(["firefox", "--headless", "--no-remote", "--profile", profile, address],
+    address = f"http://127.0.0.1:{server.server_port}/#{layout}"
+    browser = subprocess.Popen(["firefox", "--headless", "--no-remote", "--width", str(width),
+                                "--height", "800", "--profile", profile, address],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         deadline = time.monotonic() + 50
         while server.result is None and browser.poll() is None and time.monotonic() < deadline:
             server.handle_request()
         if server.result != {"passed": True}:
-            raise SystemExit(f"Firefox player test failed: {server.result or 'no result received'}")
-        print("Firefox verified control mounting, policy recovery, submission time, formats, retries and refresh races.")
+            raise SystemExit(f"Firefox {layout} player test failed: {server.result or 'no result received'}")
     finally:
         browser.terminate()
         try:
@@ -56,3 +55,11 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server, tempfile.TemporaryDirector
         except subprocess.TimeoutExpired:
             browser.kill()
             browser.wait()
+
+
+with HTTPServer(("127.0.0.1", 0), Handler) as server:
+    server.timeout = 0.5
+    for layout, width in [("desktop", 1280), ("compact", 640)]:
+        with tempfile.TemporaryDirectory() as profile:
+            check_layout(server, layout, width, profile)
+    print("Firefox verified desktop and compact toolbars, policy recovery, posting and refresh races.")

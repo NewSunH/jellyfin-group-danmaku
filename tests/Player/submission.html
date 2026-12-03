@@ -1,12 +1,29 @@
 <!doctype html>
 <meta charset="utf-8">
 <title>Danmaku player regression</title>
-<style>.videoPlayerContainer video { width: 80vw; height: 65vh; } .hide { display: none; }</style>
+<style>
+.videoPlayerContainer video { width: 80vw; height: 65vh; }
+.hide { display: none; }
+.videoOsdBottom .buttons { display: flex; flex-wrap: wrap; align-items: center; }
+.osdTimeText { margin-left: 1em; margin-right: auto; }
+</style>
 <div class="videoPlayerContainer"><video class="htmlvideoplayer"></video></div>
 <template id="videoOsd">
     <div id="videoOsdPage" class="page libraryPage" data-role="page" data-type="video-osd">
         <div class="videoOsdBottom videoOsdBottom-maincontrols">
-            <div class="osdControls"><div class="buttons"><button class="btnPause">Pause</button></div></div>
+            <div class="osdControls"><div class="buttons focuscontainer-x">
+                <div dir="ltr">
+                    <button class="btnRewind">Rewind</button>
+                    <button class="btnPause">Pause</button>
+                    <button class="btnFastForward">Forward</button>
+                </div>
+                <div class="osdTimeText">0:02</div>
+                <button class="btnUserRating hide">Rate</button>
+                <button class="btnSubtitles hide">Subtitles</button>
+                <button class="btnAudio">Audio</button>
+                <div class="volumeButtons"><button class="buttonMute">Mute</button></div>
+                <button class="btnVideoOsdSettings">Settings</button>
+            </div></div>
         </div>
     </div>
 </template>
@@ -67,7 +84,7 @@ async function until(test,message,timeoutMs=1500) {
     throw Error(message);
 }
 const videoOsd = () => document.querySelector('#videoOsd').content.firstElementChild.cloneNode(true);
-const mountedButton = page => page.querySelector('.btnPause + #danmakuControl');
+const mountedButton = page => page.querySelector('.buttons > #danmakuControl:has(+ .btnSubtitles)');
 async function checkControlLifecycle() {
     // The paused player sends no timeupdates or progress reports while the view is being built.
     await until(()=>groupReads>0,'playback policy did not load');
@@ -92,6 +109,34 @@ async function checkControlLifecycle() {
     check(document.querySelectorAll('#danmakuControl').length===1,'duplicate button in hidden and visible views');
     first.remove();
     other.remove();
+}
+async function checkControlLayout() {
+    const page=document.querySelector('[data-type="video-osd"]');
+    const button=mountedButton(page), subtitles=page.querySelector('.btnSubtitles');
+    check(page.querySelector('.btnRewind + .btnPause + .btnFastForward'),'transport buttons were reordered');
+    check(button.getBoundingClientRect().width>0 && subtitles.getBoundingClientRect().width===0,
+        'hiding subtitles also hid the danmaku button');
+    subtitles.classList.remove('hide');
+    check(mountedButton(page)===button && subtitles.getBoundingClientRect().width>0,'subtitles and danmaku cannot coexist');
+
+    const compact=location.hash==='#compact';
+    check(matchMedia('(max-width: 50em)').matches===compact,'test viewport width does not match its layout');
+    const label=button.querySelector('.dmk-control-label');
+    check(label && (label.getBoundingClientRect().width===0)===compact,'text label does not match the viewport');
+    const icon=getComputedStyle(button,'::before');
+    check(icon.content!=='none' && parseFloat(icon.width)>0,'missing toolbar icon');
+    check(button.getAttribute('aria-label')?.includes('弹幕') && button.tabIndex===0 &&
+        button.getAttribute('aria-haspopup')==='dialog','missing button name, keyboard access or dialog semantics');
+    button.focus();
+    check(document.activeElement===button,'button cannot receive focus');
+    button.click();
+    const dialog=document.querySelector('#danmakuPanel[open]');
+    check(dialog && button.getAttribute('aria-expanded')==='true','toolbar button did not open the panel');
+    const bounds=dialog.getBoundingClientRect();
+    check(bounds.left>=0 && bounds.right<=innerWidth+1,'panel extends beyond the viewport');
+    dialog.querySelector('.dmk-close').click();
+    await until(()=>button.getAttribute('aria-expanded')==='false' && document.activeElement===button,
+        'closing the panel did not return focus to the toolbar button');
 }
 function openComposer() {
     if (!document.querySelector('#danmakuPanel[open]')) document.querySelector('#danmakuControl').click();
@@ -118,6 +163,7 @@ function inVideo(node) {
 (async () => {
     await report();
     await checkControlLifecycle();
+    await checkControlLayout();
     const form=openComposer();
     await until(()=>!form.hidden,'member composer missing');
     writeDraft(form,'Pinned to the top');
