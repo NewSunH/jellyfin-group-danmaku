@@ -9,7 +9,7 @@ public sealed class ClientScript
     public ClientScript()
     {
         using var buffer = new MemoryStream();
-        foreach (string resource in new[] { "Danmaku.upstream.js", "Danmaku.groups.js" })
+        foreach (string resource in new[] { "Danmaku.upstream.js", "Danmaku.admin.js", "Danmaku.groups.js" })
         {
             using var stream = typeof(Plugin).Assembly.GetManifestResourceStream(resource)
                 ?? throw new InvalidOperationException($"Missing embedded script: {resource}");

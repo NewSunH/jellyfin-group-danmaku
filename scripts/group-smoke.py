@@ -1,6 +1,8 @@
 """Exercise the group API on the fresh loopback container created by smoke.sh."""
 
 import json
+from pathlib import Path
+import runpy
 import secrets
 import sys
 import time
@@ -94,7 +96,7 @@ def exercise(port, expected_name):
     match = [p for p in plugins if uuid.UUID(p["Id"]) == uuid.UUID("eacf6d84-f801-414b-b699-10aa9c6d72e4")]
     assert len(match) == 1 and match[0]["Status"] == "Active", "Jellyfin must report an active Danmaku plug-in"
     config = admin.call("GET", "/web/ConfigurationPage?name=Danmaku", raw=True)
-    assert b'DanmakuGroupConfig' in config, "Expected the embedded membership configuration page"
+    assert all(field in config for field in [b"DanmakuGroupConfig", b"dm-mode", b"dm-provider", b"dm-source-id"])
     item, source = find_movie(admin)
 
     users = {}
@@ -129,6 +131,18 @@ def exercise(port, expected_name):
     admin.call("PUT", members, [a_id], expected=204)
     reader.call("GET", url, expected=403)
     assert sender.call("GET", url) == [comment]
+    settings = "/Danmaku/Settings"
+    assert sender.call("GET", settings) == {"mode": "all"}
+    sender.call("PUT", settings, {"mode": "off"}, expected=403)
+    admin.call("PUT", settings, {"mode": "unknown"}, expected=400)
+    admin.call("PUT", settings, {"mode": "internal"}, expected=204)
+    assert sender.call("GET", url) == [comment]
+    admin.call("PUT", settings, {"mode": "off"}, expected=204)
+    sender.call("GET", url, expected=403)
+    sender.call("POST", url, payload, expected=403)
+    admin.call("PUT", settings, {"mode": "all"}, expected=204)
+    check = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tests/Sources/check.py"))
+    check["check_sources"](admin, sender, outsider, item)
     print("Verified timed replay, retries, nonmembers, authentication, library access, source and revocation.")
 
 

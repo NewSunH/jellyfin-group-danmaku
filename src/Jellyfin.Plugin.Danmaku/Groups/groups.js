@@ -1,100 +1,258 @@
-// Private comments travel only to the Jellyfin server serving this player.
+// Private messages are posted to the selected Jellyfin item and media version on this origin.
 ;(() => {
     'use strict';
     if (window.__danmakuPrivateGroup) return;
     window.__danmakuPrivateGroup = true;
 
-    document.addEventListener('viewshow', event => {
-        const page = event.target;
-        if (page.id !== 'DanmakuGroupConfig') return;
-        const form = page.querySelector('form');
-        const list = form.querySelector('.danmaku-members');
-        const save = form.querySelector('button');
-        const status = form.querySelector('[role=status]');
-        const key = id => id.replace(/-/g, '').toLowerCase();
-        async function refreshMembers() {
-            save.disabled = true;
-            list.replaceChildren();
-            status.textContent = '';
-            try {
-                const [users, members] = await Promise.all([
-                    ApiClient.getUsers(),
-                    ApiClient.getJSON(ApiClient.getUrl('Danmaku/Group/Members'))
-                ]);
-                const selected = new Set(members.map(key));
-                for (const user of users) {
-                    const label = document.createElement('label');
-                    label.style.display = 'block';
-                    const input = document.createElement('input');
-                    input.type = 'checkbox';
-                    input.value = user.Id;
-                    input.checked = selected.has(key(user.Id));
-                    label.append(input, document.createTextNode(' ' + user.Name));
-                    list.append(label);
-                }
-                save.disabled = false;
-            } catch {
-                status.textContent = '无法读取成员，请使用管理员账号重试。';
-            }
-        }
-        refreshMembers();
-        form.onsubmit = async event => {
-            event.preventDefault();
-            const ids = Array.from(list.querySelectorAll('input:checked'), option => option.value);
-            save.disabled = true;
-            try {
-                await ApiClient.ajax({type: 'PUT', url: ApiClient.getUrl('Danmaku/Group/Members'), contentType: 'application/json', data: JSON.stringify(ids)});
-                status.textContent = '成员已保存。重新打开视频后生效。';
-            } catch {
-                status.textContent = '保存失败，请重试。';
-            } finally {
-                save.disabled = false;
-            }
-        };
-    });
-
+    const modes = ['all', 'internal', 'off'];
+    const modeLabels = {all:'全部', internal:'仅站内', off:'关闭'};
+    const sourceLabels = {
+        matched:'已自动匹配', manual:'管理员指定', unmatched:'没有匹配的弹幕源',
+        ambiguous:'有多个候选，待管理员指定', unconfigured:'尚未配置外部弹幕源',
+        empty:'已找到来源，该集暂无弹幕', unavailable:'外部弹幕暂时不可用', disabled:'站外弹幕已关闭', xml:'本地 XML'
+    };
     let state;
     let controls;
-    let layer;
-    const duration = 6000;
+    let panel;
+    let groupLayer;
+    let externalVideo;
+    let geometry;
     const rows = new Map();
-
-    function cleanup() {
-        controls?.remove();
-        layer?.remove();
-        controls = layer = undefined;
-        rows.clear();
-    }
-
-    function endpoint(path) {
-        const api = window.ApiClient;
-        if (!api?.accessToken()) throw Error('Login required');
-        const url = new URL(api.getUrl(path), location.href);
-        if (url.origin !== location.origin) throw Error('Unexpected server');
-        return { url, token: api.accessToken() };
-    }
-
-    async function commentsRequest(context, message) {
-        const { url, token } = endpoint('Danmaku/Group/Items/' + encodeURIComponent(context.item) + '/Comments');
-        url.searchParams.set('mediaSourceId', context.source);
-        const response = await fetch(url, {
-            method: message ? 'POST' : 'GET',
-            headers: { Authorization: 'MediaBrowser Token="' + token + '"', 'Content-Type': 'application/json' },
-            credentials: 'same-origin', redirect: 'error', cache: 'no-store',
-            body: message ? JSON.stringify(message) : undefined
-        });
-        if (!response.ok) throw Object.assign(Error('Group request failed'), {status: response.status});
-        return response.json();
-    }
+    const overlay = window.JellyfinDanmakuRenderer;
 
     function video() {
         return document.querySelector('video.htmlvideoplayer') || document.querySelector('video');
     }
-
     function position(context, player) {
         return Math.max(0, Math.round(player.currentTime * 1000 + context.offset));
     }
+    function clock(ms) {
+        const seconds = Math.floor(ms / 1000);
+        return [Math.floor(seconds/3600), Math.floor(seconds/60)%60, seconds%60]
+            .slice(seconds < 3600 ? 1 : 0).map((v,i) => i ? String(v).padStart(2,'0') : String(v)).join(':');
+    }
+    function userKey() {
+        return 'danmaku.v2.' + (window.ApiClient?.getCurrentUserId?.() || '') + '.';
+    }
+    // Only these local display preferences may cross an account/device via a backup.
+    // The first value is also the original userscript's localStorage key.
+    const displayFields = {
+        mode: ['displayMode', 'all'],
+        opacity: ['danmakuopacity', 0.85, 0.1, 1],
+        fontSize: ['danmakusize', 22, 12, 48],
+        speed: ['danmakuspeed', 200, 50, 600],
+        heightRatio: ['danmakuheight', 0.65, 0.15, 1],
+        fontFamily: ['danmakuFontFamily', 'system-ui, sans-serif'],
+        fontOptions: ['danmakuFontOptions', ''],
+        chConvert: ['chConvert', 0, 0, 2],
+        danmakuDensityLimit: ['danmakuDensityLimit', 0, 0, 3],
+        useAnitOverlap: ['useAnitOverlap', 0, 0, 1],
+        mergeSimilar: ['danmakuMergeSimilar', 0, 0, 1],
+        mergeThreshold: ['danmakuMergeThreshold', 85, 50, 100],
+        stripLikeSuffix: ['danmakuStripLikeSuffix', 1, 0, 1],
+        blockKeywords: ['danmakuBlockKeywords', ''],
+        blockUsers: ['danmakuBlockUsers', ''],
+        blockColors: ['danmakuBlockColors', ''],
+        blockEnableKeywords: ['danmakuBlockEnableKeywords', 1, 0, 1],
+        blockEnableUsers: ['danmakuBlockEnableUsers', 1, 0, 1],
+        blockEnableColors: ['danmakuBlockEnableColors', 0, 0, 1],
+        danmakuFilter: ['danmakuFilter', 0, 0, 15],
+        danmakuModeFilter: ['danmakuModeFilter', 0, 0, 7]
+    };
+    function preferenceValue(key, value) {
+        const [,fallback,min,max] = displayFields[key];
+        if (key==='mode') return modes.includes(value) ? value : undefined;
+        if (typeof fallback==='string') return typeof value==='string' ? value : undefined;
+        const n = typeof value==='number' || (typeof value==='string' && value.trim()!=='') ? Number(value) : NaN;
+        if (!Number.isFinite(n)) return undefined;
+        return Math.min(max,Math.max(min,key==='heightRatio' || key==='opacity' ? n : Math.round(n)));
+    }
+    function readPreferences(item) {
+        const prefs = {};
+        const prefix = userKey();
+        for (const [key,[storage,fallback]] of Object.entries(displayFields)) {
+            let raw = localStorage.getItem(prefix+storage) ?? localStorage.getItem(storage);
+            if (!raw && key==='mode' && localStorage.getItem('danmakuSwitch')==='0') raw='off';
+            prefs[key] = preferenceValue(key,raw) ?? fallback;
+        }
+        const offset = Number(localStorage.getItem(prefix+'offset.'+item));
+        prefs.curEpOffset = Number.isFinite(offset) ? Math.min(600,Math.max(-600,offset)) : 0;
+        return prefs;
+    }
+    function settingsBackup(prefs) {
+        const settings = {};
+        for (const [key,[storage]] of Object.entries(displayFields)) settings[storage] = prefs[key];
+        return JSON.stringify({version:3,app:'jellyfin-danmaku',settings},null,2);
+    }
+    function importBackup(raw,prefs) {
+        const parsed = JSON.parse(raw), data = parsed?.settings ?? parsed;
+        if (!data || typeof data!=='object' || Array.isArray(data)) throw Error('Invalid settings');
+        const prefix = userKey();
+        let count = 0;
+        for (const [key,[storage]] of Object.entries(displayFields)) {
+            let value;
+            if (Object.hasOwn(data,storage)) value = data[storage];
+            else if (Object.hasOwn(data,key)) value = data[key]; // Standalone userscript shield rules.
+            else if (key==='mode' && [0,1,'0','1'].includes(data.danmakuSwitch)) value = Number(data.danmakuSwitch) ? 'all' : 'off';
+            const normalized = preferenceValue(key,value);
+            if (normalized===undefined) continue;
+            localStorage.setItem(prefix+storage,String(normalized));
+            prefs[key] = normalized;
+            ++count;
+        }
+        return count;
+    }
+    function displayMode(ctx) {
+        if (!ctx.policy || ctx.policy === 'off' || ctx.prefs.mode === 'off') return 'off';
+        return ctx.policy === 'internal' || ctx.prefs.mode === 'internal' ? 'internal' : 'all';
+    }
+    function endpoint(path, params) {
+        const api = window.ApiClient;
+        if (!api?.accessToken()) throw Error('Login required');
+        const url = new URL(api.getUrl(path), location.href);
+        if (url.origin !== location.origin) throw Error('Unexpected Jellyfin origin');
+        if (params) url.search = new URLSearchParams(params);
+        return {url, token:api.accessToken()};
+    }
+    async function request(path, {params, signal, body, xml}={}) {
+        const {url,token} = endpoint(path,params);
+        const headers = {Authorization:'MediaBrowser Token="' + token + '"'};
+        if (body) headers['Content-Type']='application/json';
+        const response = await fetch(url, {method:body?'POST':'GET', signal, headers,
+            credentials:'same-origin', redirect:'error', cache:'no-store', body:body ? JSON.stringify(body) : undefined});
+        if (!response.ok) throw Object.assign(Error('Danmaku request failed'), {status:response.status});
+        return xml ? response.text() : response.json();
+    }
+    function groupRequest(ctx,body,signal) {
+        return request('Danmaku/Group/Items/'+ctx.item+'/Comments', {params:{mediaSourceId:ctx.source},body,signal});
+    }
 
+    function clearGroup() {
+        for (const row of rows.values()) row.effect.cancel();
+        rows.clear();
+        groupLayer?.remove();
+        groupLayer = geometry = undefined;
+    }
+    function releaseGraphics() {
+        overlay.clear();
+        externalVideo = undefined;
+        clearGroup();
+    }
+    function removeControls() {
+        panel?.close();
+        panel?.remove();
+        controls?.remove();
+        panel = controls = undefined;
+    }
+    function endPlayback() {
+        state?.lifetime.abort();
+        state?.groupRequest?.abort();
+        state?.sourceRequest?.abort();
+        state = undefined;
+        releaseGraphics();
+        removeControls();
+    }
+    function active(ctx) { return state === ctx && !ctx.lifetime.signal.aborted; }
+
+    async function readPolicy(ctx) {
+        if (ctx.policyPending) return;
+        ctx.policyPending = true;
+        ctx.lastPolicyAt = Date.now();
+        try {
+            const result = await request('Danmaku/Settings', {signal:ctx.lifetime.signal});
+            if (!active(ctx)) return;
+            const next = modes.includes(result.mode) ? result.mode : 'off';
+            if (next !== ctx.policy) {
+                ctx.policy = next;
+                // A policy change may also change membership or the configured source.
+                applyMode(ctx,true);
+            }
+        } catch {
+            if (active(ctx)) {
+                ctx.policy = 'off';
+                applyMode(ctx,true);
+            }
+        } finally {
+            ctx.policyPending = false;
+        }
+    }
+    async function loadGroup(ctx) {
+        const operation = ctx.groupRequest = new AbortController();
+        ctx.groupLoading = true;
+        ctx.lastGroupAt = Date.now();
+        try {
+            const comments = await groupRequest(ctx,null,operation.signal);
+            if (!active(ctx) || operation.signal.aborted) return;
+            ctx.comments = comments.sort((a,b)=>a.positionMs-b.positionMs);
+            ctx.member = true;
+            ctx.groupError = false;
+        } catch (err) {
+            if (!active(ctx) || operation.signal.aborted) return;
+            ctx.member = false;
+            ctx.groupError = err.status !== 403 && err.status !== 404;
+            ctx.comments = [];
+            clearGroup();
+        } finally {
+            if (ctx.groupRequest === operation) ctx.groupLoading = false;
+        }
+        refresh();
+        updatePanel();
+    }
+    async function loadSource(ctx) {
+        const operation = ctx.sourceRequest = new AbortController();
+        ctx.sourceState='loading';
+        try {
+            const data = await request('Danmaku/Sources/Items/'+ctx.item+'/Comments', {
+                params:{chConvert:ctx.prefs.chConvert}, signal:operation.signal
+            });
+            if (!active(ctx) || operation.signal.aborted) return;
+            let comments = Array.isArray(data.comments) ? data.comments : [];
+            let status = data.status;
+            if (!comments.length && ['unconfigured','unmatched','ambiguous','empty'].includes(status)) {
+                // Local XML is an optional existing plug-in. Manual bindings and provider errors are authoritative.
+                try {
+                    const text = await request('api/danmu/'+ctx.item+'/raw', {signal:operation.signal,xml:true});
+                    const xml = new DOMParser().parseFromString(text,'text/xml');
+                    comments = Array.from(xml.getElementsByTagName('d'), d => {
+                        const [time,mode,,color,,,sender,id] = (d.getAttribute('p') || '').split(',');
+                        return {p:[time,mode,color,sender||''].join(','),cid:id,m:d.textContent};
+                    });
+                    if (comments.length) status='xml';
+                } catch { /* Missing sidecar or optional XML plug-in. */ }
+            }
+            if (!active(ctx) || operation.signal.aborted) return;
+            ctx.external = comments;
+            ctx.sourceState = status;
+            ctx.sourceTitle = String(data.sourceTitle || '');
+        } catch {
+            if (!active(ctx) || operation.signal.aborted) return;
+            ctx.sourceState='unavailable';
+        }
+        externalVideo = undefined;
+        refresh();
+        updatePanel();
+    }
+    function clearSource(ctx) {
+        ctx.sourceRequest?.abort();
+        ctx.sourceRequest=undefined;
+        ctx.external=[];
+        ctx.sourceState='';
+        ctx.sourceTitle='';
+    }
+    function applyMode(ctx, reset=false) {
+        const mode = displayMode(ctx);
+        if (ctx.policy==='off') removeControls();
+        if (reset || mode==='off') {
+            ctx.groupRequest?.abort(); ctx.groupRequest=undefined;
+            ctx.comments=[]; ctx.member=undefined; ctx.groupError=false;
+        }
+        if (reset || mode!=='all') clearSource(ctx);
+        releaseGraphics();
+        if (mode!=='off' && !ctx.groupRequest) loadGroup(ctx);
+        if (mode==='all' && !ctx.sourceRequest) loadSource(ctx);
+        refresh();
+        updatePanel();
+    }
     function requestId() {
         // getRandomValues also works on plain HTTP inside a home network.
         const bytes = crypto.getRandomValues(new Uint8Array(16));
@@ -104,143 +262,402 @@
         return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-');
     }
 
+    function installStyle() {
+        if (document.getElementById('danmakuPlayerStyle')) return;
+        const style = document.createElement('style');
+        style.id = 'danmakuPlayerStyle';
+        style.textContent = `
+#danmakuControl {display:inline-flex;align-items:center;justify-content:center;gap:.35em;border:0;color:inherit;background:transparent;cursor:pointer;font:inherit;font-size:clamp(.85rem,1.3vw,1.05rem);padding:.55em .7em;border-radius:.5em;white-space:nowrap;vertical-align:middle}
+#danmakuControl:hover,#danmakuControl:focus-visible,#danmakuControl[aria-expanded=true]{background:rgba(255,255,255,.15)}
+#danmakuControl::before{content:"";width:1.15em;height:.85em;border:1.5px solid currentColor;border-radius:.23em;background:linear-gradient(currentColor,currentColor) 25% 33% / 45% 1.5px no-repeat,linear-gradient(currentColor,currentColor) 74% 69% / 47% 1.5px no-repeat}
+#danmakuPanel{position:fixed;inset:auto;box-sizing:border-box;width:min(24.5rem,calc(100vw - 1.25rem));max-height:calc(100dvh - 1.25rem);margin:0;padding:0;border:1px solid #3d4757;border-radius:1.1rem;background:#18202c;color:#eff4fa;box-shadow:0 14px 50px #0009;color-scheme:dark;font:400 15px/1.45 system-ui,-apple-system,"Noto Sans CJK SC",sans-serif;overflow:auto;overscroll-behavior:contain}
+#danmakuPanel::backdrop{background:rgba(6,10,18,.28)}
+#danmakuPanel [hidden]{display:none!important}
+#danmakuPanel *{box-sizing:border-box}
+#danmakuPanel header{display:flex;align-items:center;justify-content:space-between;padding:1rem 1.05rem .55rem}
+#danmakuPanel h2{margin:0;font-size:1.12rem;line-height:1.4;font-weight:650;color:inherit}
+#danmakuPanel button,#danmakuPanel input,#danmakuPanel select,#danmakuPanel textarea{font:inherit}
+#danmakuPanel button,#danmakuPanel summary{cursor:pointer}
+#danmakuPanel button:focus-visible,#danmakuPanel input:focus-visible,#danmakuPanel textarea:focus-visible,#danmakuPanel select:focus-visible,#danmakuPanel summary:focus-visible{outline:2px solid #79dcfa;outline-offset:2px}
+#danmakuPanel .dmk-close{width:2rem;height:2rem;display:grid;place-items:center;border:0;border-radius:50%;color:#bdcad8;background:#ffffff0d;font-size:1.35rem;line-height:1}
+#danmakuPanel .dmk-body{padding:0 1.05rem 1rem}
+#danmakuPanel .dmk-modes{display:flex;gap:.2rem;padding:.22rem;border-radius:.65rem;background:#0e151e}
+#danmakuPanel .dmk-modes button{flex:1;background:transparent;color:#b8c4d4;border:0;border-radius:.45rem;min-height:2.2rem;padding:.2rem .35rem;font-size:.87rem;font-weight:550}
+#danmakuPanel .dmk-modes button[aria-pressed=true]{background:#33465a;color:#d4f3ff}
+#danmakuPanel .dmk-composer{margin:1.05rem 0 0}
+#danmakuPanel .dmk-compose-label{display:flex;align-items:center;justify-content:space-between;margin-bottom:.4rem;font-size:.86rem;font-weight:600}
+#danmakuPanel time{font-variant-numeric:tabular-nums;font-weight:450;color:#acc0d3}
+#danmakuPanel .dmk-inputrow{display:flex;align-items:center;gap:.45rem;padding:.32rem .35rem .32rem .7rem;background:#101721;border:1px solid #445364;border-radius:.72rem}
+#danmakuPanel .dmk-inputrow:focus-within{border-color:#79cde7}
+#danmakuPanel .dmk-inputrow input{min-width:0;flex:1;outline:none;background:transparent;color:inherit;border:0;min-height:2rem;padding:0}
+#danmakuPanel .dmk-inputrow input::placeholder{color:#98a8b8}
+#danmakuPanel .dmk-send{border:0;border-radius:.46rem;background:#a9e5f7;color:#092734;padding:.4rem .8rem;font-weight:650}
+#danmakuPanel .dmk-send:disabled{opacity:.45;cursor:default}
+#danmakuPanel .dmk-feedback:not(:empty),#danmakuPanel .dmk-source:not(:empty){margin:.55rem 0 0;color:#b4c1d0;font-size:.8rem;overflow-wrap:anywhere}
+#danmakuPanel .dmk-feedback:empty,#danmakuPanel .dmk-source:empty{display:none}
+#danmakuPanel details{border-top:1px solid #ffffff1a;margin-top:.9rem;padding-top:.7rem}
+#danmakuPanel summary{font-size:.87rem;color:#d3deea;padding:.15rem 0}
+#danmakuPanel .dmk-settings{display:grid;gap:.75rem;padding:.8rem 0 .15rem}
+#danmakuPanel .dmk-field{display:grid;grid-template-columns:6.2rem minmax(0,1fr);align-items:center;gap:.5rem;color:#c3cfdd;font-size:.85rem}
+#danmakuPanel .dmk-field :is(input,select,textarea){min-width:0;width:100%;accent-color:#85d8ef}
+#danmakuPanel .dmk-field :is(input[type=number],input[type=text],select,textarea){background:#101721;color:inherit;border:1px solid #415265;border-radius:.4rem;padding:.32rem .42rem}
+#danmakuPanel textarea{resize:vertical}
+#danmakuPanel .dmk-settings details{margin-top:0}
+#danmakuPanel .dmk-backup textarea{display:block;width:100%;margin:.55rem 0;padding:.45rem;color:inherit;background:#101721;border:1px solid #415265;border-radius:.45rem}
+#danmakuPanel .dmk-backup button{margin-right:.45rem;padding:.35rem .7rem;color:#d4eff8;border:1px solid #486275;border-radius:.45rem;background:#263746}
+#danmakuPanel .dmk-backup output{display:block;margin-top:.35rem;font-size:.8rem;color:#bccbdc}
+#danmakuPanel .dmk-checks{display:flex;gap:.65rem;flex-wrap:wrap;font-size:.82rem;color:#c3cfdd}
+#danmakuPanel .dmk-checks label{display:flex;align-items:center;gap:.24rem}
+#danmakuPanel .dmk-checks input{accent-color:#85d8ef}
+@media (max-width:500px){#danmakuPanel{width:calc(100vw - 1rem);border-radius:1rem}#danmakuPanel input[type=text]{font-size:16px}}
+`;
+        document.head.append(style);
+    }
     function createControls(anchor) {
-        controls = document.createElement('span');
-        controls.className = 'danmaku-group-controls';
-        const button = document.createElement('button');
-        button.type = 'button';
-        button.className = 'paper-icon-button-light';
-        button.textContent = '群弹幕';
-        button.title = '发送群内弹幕';
-        const form = document.createElement('form');
-        form.hidden = true;
-        form.style.cssText = 'position:absolute;bottom:100%;left:5%;max-width:90%;background:#171717;color:white;padding:.65em;z-index:20';
-        const input = document.createElement('input');
-        input.type = 'text';
-        input.maxLength = 240;
-        input.placeholder = '只向群成员发送';
-        input.ariaLabel = '群内弹幕内容';
-        const send = document.createElement('button');
-        send.type = 'submit';
-        send.textContent = '发送';
-        const status = document.createElement('span');
-        status.setAttribute('role', 'status');
-        form.append(input, send, status);
-        for (const type of ['keydown', 'keyup', 'keypress']) {
-            input.addEventListener(type, e => e.stopPropagation());
-        }
-        button.addEventListener('click', () => {
-            form.hidden = !form.hidden;
-            if (!form.hidden) input.focus();
-        });
-        // Reuse the same id on a failed network retry so a lost response cannot duplicate a post.
-        let pending;
-        input.addEventListener('input', () => { pending = undefined; });
-        form.addEventListener('submit', async event => {
-            event.preventDefault();
-            const context = state;
-            const player = video();
-            if (!context || !player || send.disabled || !input.value.trim()) return;
-            pending ??= { id: requestId(), positionMs: position(context, player), text: input.value.trim() };
-            send.disabled = true;
-            try {
-                const posted = await commentsRequest(context, pending);
-                if (state !== context) return;
-                if (!context.comments.some(c => c.id === posted.id)) context.comments.push(posted);
-                context.comments.sort((a, b) => a.positionMs - b.positionMs);
-                status.textContent = ' 已发送';
-                input.value = '';
-                pending = undefined;
-                refresh();
-            } catch (error) {
-                status.textContent = error.status === 403 ? ' 群成员权限已变更' : ' 发送失败，请重试';
-                if (error.status === 403 && state === context) { context.allowed = false; cleanup(); }
-            } finally { send.disabled = false; }
-        });
-        controls.append(button, form);
+        installStyle();
+        controls = document.createElement('button');
+        controls.id='danmakuControl';
+        controls.type='button';
+        controls.textContent='弹幕';
+        controls.title='弹幕显示与发送';
+        controls.setAttribute('aria-label','弹幕显示与发送');
+        controls.setAttribute('aria-haspopup','dialog');
+        controls.setAttribute('aria-expanded','false');
+        controls.addEventListener('click',openPanel);
         anchor.after(controls);
     }
 
-    function render(context, player, now) {
-        const rect = player.getBoundingClientRect();
-        const parent = document.fullscreenElement || player.closest('.videoPlayerContainer') || document.body;
-        if (!layer) {
-            layer = document.createElement('div');
-            layer.className = 'danmaku-group-layer';
-            layer.style.cssText = 'position:fixed;pointer-events:none;overflow:hidden;z-index:4';
+    function openPanel() {
+        if (panel?.open || !state || state.policy==='off') return;
+        const ctx = state;
+        const dialog = panel = document.createElement('dialog');
+        dialog.id='danmakuPanel';
+        dialog.setAttribute('aria-labelledby','dmk-title');
+        dialog.innerHTML=`
+<header><h2 id="dmk-title">弹幕</h2><button class="dmk-close" type="button" aria-label="关闭面板">×</button></header>
+<div class="dmk-body">
+    <div class="dmk-modes" role="group" aria-label="弹幕显示范围"></div>
+    <form class="dmk-composer" hidden>
+        <label class="dmk-compose-label" for="dmk-message"><span>发送站内弹幕</span><time></time></label>
+        <div class="dmk-inputrow"><input id="dmk-message" type="text" autocomplete="off" maxlength="240" placeholder="在这一刻说点什么…" aria-label="群内弹幕内容"><button class="dmk-send" type="submit" disabled>发送</button></div>
+    </form>
+    <p class="dmk-feedback" role="status" aria-live="polite"></p>
+    <p class="dmk-source"></p>
+    <details><summary>外观与过滤</summary><div class="dmk-settings"></div></details>
+</div>`;
+        (document.fullscreenElement || document.body).append(dialog);
+        const choices=dialog.querySelector('.dmk-modes');
+        for (const value of modes) {
+            const choice=document.createElement('button');
+            choice.type='button'; choice.dataset.mode=value; choice.textContent=modeLabels[value];
+            choice.addEventListener('click',()=>{
+                ctx.prefs.mode=value;
+                localStorage.setItem(userKey()+'displayMode',value);
+                applyMode(ctx);
+            });
+            choices.append(choice);
         }
-        if (parent !== player && layer.parentElement !== parent) parent.append(layer);
-        Object.assign(layer.style, {left: rect.left+'px', top: rect.top+'px', width: rect.width+'px', height: rect.height+'px'});
-        const comments = context.comments;
-        // Binary search avoids scanning the full episode on every timeupdate.
-        let lo = 0, hi = comments.length;
-        while (lo < hi) {
-            const mid = (lo + hi) >>> 1;
-            if (comments[mid].positionMs < now - duration) lo = mid + 1; else hi = mid;
-        }
-        const visible = new Set();
-        for (let n = lo; n < comments.length && comments[n].positionMs <= now; ++n) {
-            const c = comments[n];
-            visible.add(c.id);
-            let row = rows.get(c.id);
-            if (!row) {
-                const node = document.createElement('span');
-                node.textContent = c.text;
-                node.style.cssText = 'position:absolute;left:0;color:#fff;font:600 clamp(18px,2vw,30px) sans-serif;text-shadow:1px 1px 3px #000,-1px -1px 2px #000;white-space:pre';
-                node.style.top = (4 + (n % 4) * 8) + '%';
-                layer.append(node);
-                const effect = node.animate([{transform:'translateX('+rect.width+'px)'},{transform:'translateX(-100%)'}], {duration, fill:'both'});
-                row = { node, effect };
-                rows.set(c.id, row);
+
+        const form=dialog.querySelector('form');
+        const input=form.querySelector('input');
+        const send=form.querySelector('button');
+        const status=dialog.querySelector('.dmk-feedback');
+        const time=form.querySelector('time');
+        let timestamp;
+        let pending;
+        function chooseTime() {
+            if (video() && !input.value && !pending) {
+                timestamp=position(ctx,video()); time.textContent=clock(timestamp);
             }
-            const elapsed = now - c.positionMs;
-            if (Math.abs(Number(row.effect.currentTime) - elapsed) > 140 || player.paused) row.effect.currentTime = elapsed;
-            if (row.effect.playbackRate !== player.playbackRate) row.effect.playbackRate = player.playbackRate;
-            if (player.paused && row.effect.playState !== 'paused') row.effect.pause();
-            if (!player.paused && row.effect.playState !== 'running') row.effect.play();
         }
-        for (const [id, row] of rows) {
-            if (!visible.has(id)) { row.effect.cancel(); row.node.remove(); rows.delete(id); }
+        chooseTime();
+        input.addEventListener('focus',chooseTime);
+        input.addEventListener('input',()=>{
+            pending=undefined;
+            send.disabled=!input.value.trim();
+            status.textContent='';
+            if (!input.value) chooseTime();
+        });
+        input.addEventListener('keydown',event=>{
+            if (event.key==='Enter' && event.isComposing) event.preventDefault();
+        });
+        form.addEventListener('submit',async event=>{
+            event.preventDefault();
+            if (!active(ctx) || !ctx.member || displayMode(ctx)==='off' || send.disabled || !input.value.trim()) return;
+            pending ??= {id:requestId(), positionMs:timestamp ?? position(ctx,video()), text:input.value.trim()};
+            send.disabled=true;
+            input.readOnly=true;
+            try {
+                const posted=await groupRequest(ctx,pending,ctx.lifetime.signal);
+                if (!active(ctx)) return;
+                if (ctx.member && !ctx.comments.some(c=>c.id===posted.id)) {
+                    ctx.comments.push(posted); ctx.comments.sort((a,b)=>a.positionMs-b.positionMs);
+                }
+                status.textContent='已发送到 '+clock(posted.positionMs);
+                input.value=''; pending=undefined; chooseTime(); refresh();
+            } catch (err) {
+                if (!active(ctx)) return;
+                if (err.status===403) {
+                    ctx.member=false; ctx.comments=[]; ctx.groupError=false;
+                    updatePanel(); refresh();
+                } else {
+                    status.textContent='发送失败，可以重试。';
+                }
+            } finally {input.readOnly=false; send.disabled=!input.value.trim();}
+        });
+        setupAppearance(dialog,ctx);
+        dialog.querySelector('.dmk-close').addEventListener('click',()=>dialog.close());
+        dialog.addEventListener('click',event=>{
+            if (event.target!==dialog) return;
+            const bounds=dialog.getBoundingClientRect();
+            if (event.clientX<bounds.left || event.clientX>bounds.right || event.clientY<bounds.top || event.clientY>bounds.bottom) dialog.close();
+        });
+        for (const type of ['keydown','keyup','keypress']) dialog.addEventListener(type,e=>e.stopPropagation());
+        dialog.addEventListener('close',()=>{
+            if (panel===dialog) panel=undefined;
+            dialog.remove();
+            controls?.setAttribute('aria-expanded','false');
+            if (controls?.isConnected && state===ctx) controls.focus({preventScroll:true});
+        },{once:true});
+        controls.setAttribute('aria-expanded','true');
+        updatePanel();
+        dialog.showModal();
+        placePanel();
+    }
+    function placePanel() {
+        if (!panel?.open || !controls) return;
+        const rect=controls.getBoundingClientRect();
+        const view=window.visualViewport;
+        const width=view?.width || innerWidth;
+        const height=view?.height || innerHeight;
+        const bottomInset=innerHeight-height-(view?.offsetTop || 0);
+        const left=width<500 ? 8 : Math.max(8,Math.min(rect.left,width-panel.offsetWidth-8));
+        const bottom=Math.min(Math.max(8,height-rect.top+8),height*.28);
+        panel.style.left=left+'px'; panel.style.bottom=(bottomInset+bottom)+'px';
+        panel.style.maxHeight=Math.max(100,height-bottom-12)+'px';
+    }
+    function updatePanel() {
+        if (!panel || !state) return;
+        const ctx=state, mode=displayMode(ctx);
+        for (const option of panel.querySelectorAll('[data-mode]')) {
+            option.hidden=option.dataset.mode==='all' && ctx.policy!=='all';
+            option.setAttribute('aria-pressed',String(option.dataset.mode===mode));
         }
+        panel.querySelector('form').hidden=!ctx.member || mode==='off';
+        panel.querySelector('details').hidden=mode==='off';
+        panel.querySelectorAll('[data-external]').forEach(el=>{el.hidden=mode!=='all';});
+        const status=panel.querySelector('.dmk-feedback');
+        if (mode!=='off' && ctx.member===false) status.textContent=ctx.groupError?'暂时无法读取站内弹幕。':'此账号尚未加入站内弹幕群。';
+        else if (mode==='off' || status.textContent.startsWith('此账号') || status.textContent.startsWith('暂时无法')) status.textContent='';
+        const source=panel.querySelector('.dmk-source');
+        const info=ctx.sourceState==='loading'?'正在匹配…':sourceLabels[ctx.sourceState] || '';
+        const title=['matched','manual'].includes(ctx.sourceState) ? ctx.sourceTitle : '';
+        source.textContent=mode==='all' && info ? '站外弹幕 · '+info+(title?' · '+title:'') : '';
+    }
+    function setupAppearance(dialog,ctx) {
+        const settings=dialog.querySelector('.dmk-settings');
+        let container=settings;
+        const syncFields=[];
+        function apply(key,storage,value) {
+            ctx.prefs[key]=value;
+            localStorage.setItem(userKey()+storage,String(value));
+            if (key==='chConvert') {
+                clearSource(ctx);
+                applyMode(ctx);
+            } else {
+                releaseGraphics();
+                refresh();
+            }
+        }
+        function field(label,key,storage,type,options={},external=false) {
+            const row=document.createElement('label');row.className='dmk-field';
+            const name=document.createElement('span');name.textContent=label;
+            const input=document.createElement(['select','textarea'].includes(type)?type:'input');
+            if (type==='select') {
+                for (const [v,text] of Object.entries(options)) input.add(new Option(text,v));
+            } else {
+                if (type!=='textarea') input.type=type;
+                Object.assign(input,options);
+            }
+            input.value=ctx.prefs[key];
+            syncFields.push(()=>{input.value=ctx.prefs[key];});
+            if (external) row.dataset.external='';
+            input.addEventListener('change',()=>{
+                const numeric=typeof ctx.prefs[key]==='number';
+                const value=numeric?Number(input.value):input.value;
+                if (numeric && (!Number.isFinite(value) || !input.checkValidity())) {
+                    input.value=ctx.prefs[key];return;
+                }
+                apply(key,storage,value);
+            });
+            row.append(name,input);container.append(row);
+            return input;
+        }
+        function checkboxRow(entries,external=false) {
+            const row=document.createElement('div'); row.className='dmk-checks';
+            if (external) row.dataset.external='';
+            for (const [label,key,storage,bit] of entries) {
+                const el=document.createElement('label'), input=document.createElement('input');
+                input.type='checkbox';
+                const sync=()=>{input.checked=bit ? !(ctx.prefs[key]&bit) : !!ctx.prefs[key];};
+                syncFields.push(sync);
+                sync();
+                input.addEventListener('change',()=>{
+                    const value=bit ? (input.checked ? ctx.prefs[key]&~bit : ctx.prefs[key]|bit) : Number(input.checked);
+                    apply(key,storage,value);
+                });
+                el.append(input,document.createTextNode(label));row.append(el);
+            }
+            container.append(row);
+        }
+        field('不透明度','opacity','danmakuopacity','range',{min:'0.1',max:'1',step:'.05'});
+        field('显示区域','heightRatio','danmakuheight','range',{min:'.15',max:'1',step:'.05'});
+        field('字号 (px)','fontSize','danmakusize','number',{min:'12',max:'48'});
+        field('弹幕字体','fontFamily','danmakuFontFamily','text',{placeholder:'例如 Noto Sans CJK SC'});
+        field('站外字形','fontOptions','danmakuFontOptions','text',{placeholder:'例如 bold 或 italic'},true);
+        field('速度 (px/s)','speed','danmakuspeed','number',{min:'50',max:'600'});
+        field('站外偏移 (秒)','curEpOffset','offset.'+ctx.item,'number',{min:'-600',max:'600',step:'.1'},true);
+        field('站外密度限制','danmakuDensityLimit','danmakuDensityLimit','select',{0:'不限',1:'低',2:'中',3:'高'},true);
+        field('兼容源文字','chConvert','chConvert','select',{0:'保持原文',1:'转为简体',2:'转为繁体'},true)
+            .title='简繁转换由弹弹play 兼容源提供';
+        checkboxRow([['防重叠','useAnitOverlap','useAnitOverlap'],['合并相似弹幕','mergeSimilar','danmakuMergeSimilar']],true);
+        const filters=document.createElement('details');
+        filters.dataset.external='';
+        const summary=document.createElement('summary');
+        summary.textContent='站外屏蔽规则';
+        container=document.createElement('div');
+        container.className='dmk-settings';
+        filters.append(summary,container);
+        settings.append(filters);
+        checkboxRow([['显示顶部','danmakuModeFilter','danmakuModeFilter',2],['显示底部','danmakuModeFilter','danmakuModeFilter',1],['显示滚动','danmakuModeFilter','danmakuModeFilter',4]]);
+        checkboxRow([['哔哩哔哩','danmakuFilter','danmakuFilter',1],['巴哈姆特','danmakuFilter','danmakuFilter',2],['弹弹play','danmakuFilter','danmakuFilter',4],['其他来源','danmakuFilter','danmakuFilter',8]]);
+        checkboxRow([['屏蔽关键词','blockEnableKeywords','danmakuBlockEnableKeywords'],['屏蔽发送者','blockEnableUsers','danmakuBlockEnableUsers'],['屏蔽颜色','blockEnableColors','danmakuBlockEnableColors']]);
+        field('关键词','blockKeywords','danmakuBlockKeywords','textarea',{rows:2,placeholder:'每行一个词或 /正则/'});
+        field('发送者','blockUsers','danmakuBlockUsers','textarea',{rows:2,placeholder:'每行一个发送者'});
+        field('颜色','blockColors','danmakuBlockColors','text',{placeholder:'例如 #ff0000, #00ff00'});
+        field('合并阈值 (%)','mergeThreshold','danmakuMergeThreshold','number',{min:'50',max:'100'});
+        checkboxRow([['移除正文末尾的点赞数','stripLikeSuffix','danmakuStripLikeSuffix']]);
+
+        const backup=document.createElement('details');
+        backup.className='dmk-backup';
+        backup.innerHTML=`<summary>导入或导出显示设置</summary>
+            <textarea rows="4" maxlength="524288" aria-label="显示设置 JSON" placeholder="粘贴设置 JSON，或导出后复制到其他设备"></textarea>
+            <button type="button" data-backup="import">导入</button><button type="button" data-backup="export">导出</button>
+            <output aria-live="polite"></output>`;
+        settings.append(backup);
+        const json=backup.querySelector('textarea'), feedback=backup.querySelector('output');
+        backup.querySelector('[data-backup=export]').addEventListener('click',()=>{
+            json.value=settingsBackup(ctx.prefs);
+            json.focus();
+            json.select();
+            feedback.textContent='已选中显示设置，可复制保存。';
+        });
+        backup.querySelector('[data-backup=import]').addEventListener('click',()=>{
+            try {
+                const oldConversion=ctx.prefs.chConvert;
+                const count=importBackup(json.value,ctx.prefs);
+                if (!count) {feedback.textContent='没有找到可导入的显示设置。';return;}
+                if (oldConversion!==ctx.prefs.chConvert) clearSource(ctx);
+                for (const sync of syncFields) sync();
+                applyMode(ctx);
+                // An old full backup can include private server credentials. Remove
+                // the pasted payload once its allowlisted display fields are read.
+                json.value='';
+                feedback.textContent='已导入 '+count+' 项显示设置。';
+            } catch {
+                feedback.textContent='导入失败，请检查设置 JSON。';
+            }
+        });
     }
 
     function refresh() {
-        const player = video();
-        if (!state?.allowed || !player?.isConnected || player.ended) return;
-        const anchor = document.querySelector('div[data-type="video-osd"] .btnPause, .videoOsdBottom .btnPause, .btnPause');
+        const ctx=state, player=video();
+        if (!ctx || !ctx.policy || ctx.policy==='off' || !player || player.ended) return;
+        const anchor=document.querySelector('div[data-type="video-osd"]:not(.hide) .btnPause, .videoOsdBottom .btnPause, .btnPause');
         if (anchor && !controls?.isConnected) createControls(anchor);
-        render(state, player, position(state, player));
+        else if (anchor && anchor.parentElement!==controls.parentElement) anchor.after(controls);
+        const mode=displayMode(ctx);
+        if (mode==='off') return;
+        const rect=player.getBoundingClientRect();
+        const parent=document.fullscreenElement || player.closest('.videoPlayerContainer') || document.body;
+        if (parent===player || !rect.width || !rect.height) return;
+        if (mode==='all' && ctx.external.length && (player!==externalVideo || !document.getElementById('danmakuWrapper')?.isConnected)) {
+            overlay.draw(player,ctx.external,{...ctx.prefs,curEpOffset:ctx.prefs.curEpOffset-ctx.offset/1000});
+            externalVideo=player;
+        }
+        if (ctx.member && ctx.comments.length) renderGroup(ctx,player,parent,rect);
     }
 
-    function observe(report, stopped) {
-        const item = report?.ItemId;
-        const source = report?.MediaSourceId;
-        if (stopped) {
-            if (state?.item === item && (!report.PlaySessionId || state.session === report.PlaySessionId)) {
-                state = undefined; cleanup();
+    function renderGroup(ctx,player,parent,rect) {
+        if (!groupLayer) {
+            groupLayer=document.createElement('div'); groupLayer.className='danmaku-group-layer';
+            groupLayer.setAttribute('aria-hidden','true');
+            groupLayer.style.cssText='position:fixed;pointer-events:none;overflow:hidden;z-index:5';
+        }
+        if (groupLayer.parentElement!==parent) parent.append(groupLayer);
+        const p=ctx.prefs;
+        const height=Math.max(1,rect.height*p.heightRatio);
+        const laneCount=Math.max(1,Math.min(6,Math.floor(height/(p.fontSize*1.55))));
+        const key=[rect.left,rect.top,rect.width,height,p.fontSize,p.speed,p.opacity].join(',');
+        if (geometry!==key) {
+            for (const row of rows.values()) {row.effect.cancel();row.node.remove();}
+            rows.clear();geometry=key;
+            Object.assign(groupLayer.style,{left:rect.left+'px',top:rect.top+'px',width:rect.width+'px',
+                height:height+'px',opacity:p.opacity});
+        }
+        const now=position(ctx,player), duration=Math.max(1800,Math.ceil(rect.width*1000/p.speed));
+        const comments=ctx.comments;
+        let lo=0,hi=comments.length;
+        while (lo<hi) {
+            const mid=(lo+hi)>>>1;
+            if (comments[mid].positionMs<now-duration) lo=mid+1;else hi=mid;
+        }
+        const visible=new Set();
+        for (let n=lo;n<comments.length && comments[n].positionMs<=now;++n) {
+            const c=comments[n];
+            visible.add(c.id);
+            let row=rows.get(c.id);
+            if (!row) {
+                const node=document.createElement('span');
+                node.textContent=c.text;
+                node.style.cssText='position:absolute;left:0;color:white;line-height:1.45;font-weight:600;text-shadow:1px 1px 3px #000,-1px -1px 2px #000;white-space:pre';
+                node.style.fontSize=p.fontSize+'px';node.style.fontFamily=p.fontFamily;
+                node.style.top=((n%laneCount)*p.fontSize*1.55)+'px';
+                groupLayer.append(node);
+                const effect=node.animate([{transform:'translateX('+rect.width+'px)'},{transform:'translateX(-100%)'}],{duration,fill:'both'});
+                row={node,effect};rows.set(c.id,row);
             }
-            return;
+            const elapsed=now-c.positionMs;
+            if (Math.abs(Number(row.effect.currentTime)-elapsed)>140 || player.paused) row.effect.currentTime=elapsed;
+            if (row.effect.playbackRate!==player.playbackRate) row.effect.playbackRate=player.playbackRate;
+            if (player.paused && row.effect.playState!=='paused') row.effect.pause();
+            if (!player.paused && row.effect.playState!=='running') row.effect.play();
         }
-        if (!/^[\da-f-]{32,36}$/i.test(item || '') || typeof source !== 'string' || !source) return;
-        const player = video();
-        const offset = player && Number.isFinite(report.PositionTicks)
-            ? Math.round(report.PositionTicks / 10000 - player.currentTime * 1000) : 0;
-        if (state?.item === item && state.source === source && state.session === report.PlaySessionId) {
-            if (player && Number.isFinite(report.PositionTicks)) state.offset = offset;
-            refresh();
-            return;
-        }
-        cleanup();
-        const context = { item, source, session: report.PlaySessionId, offset, allowed:false, comments:[] };
-        state = context;
-        commentsRequest(context).then(comments => {
-            if (state !== context) return;
-            context.comments = comments.sort((a,b) => a.positionMs - b.positionMs);
-            context.allowed = true;
-            refresh();
-        }).catch(() => { /* Other users have no group UI. */ });
+        for (const [id,row] of rows) if (!visible.has(id)) { row.effect.cancel();row.node.remove();rows.delete(id); }
     }
 
+    function observe(report,stopped) {
+        const item=report?.ItemId,source=report?.MediaSourceId;
+        if (stopped) {
+            if (state?.item===item && (!report.PlaySessionId || state.session===report.PlaySessionId)) endPlayback();
+            return;
+        }
+        if (!/^[\da-f-]{32,36}$/i.test(item || '') || typeof source!=='string' || !source) return;
+        const player=video(),hasPosition=player && Number.isFinite(report.PositionTicks);
+        const offset=hasPosition ? Math.round(report.PositionTicks/10000-player.currentTime*1000) : 0;
+        if (state?.item===item && state.source===source && (!report.PlaySessionId || !state.session || state.session===report.PlaySessionId)) {
+            state.session ||= report.PlaySessionId;
+            if (hasPosition && Math.abs(offset-state.offset)>350) {state.offset=offset;externalVideo=undefined;}
+            if (Date.now()-state.lastPolicyAt>30000) readPolicy(state);
+            if (displayMode(state)!=='off' && !state.groupLoading && Date.now()-state.lastGroupAt>15000) loadGroup(state);
+            refresh();
+            return;
+        }
+        endPlayback();
+        const ctx=state={item,source,session:report.PlaySessionId,offset,prefs:readPreferences(item),
+            lifetime:new AbortController(),comments:[],external:[],policy:undefined,policyPending:false,member:undefined};
+        readPolicy(ctx);
+    }
     // The player's normal authenticated reports carry the actual media version and
     // full episode timestamp, including a transcode stream's start offset.
     function reportPath(address) {
@@ -273,11 +690,13 @@
         if (match && typeof body === 'string') parseReport(body, match);
         return originalSend.apply(this, arguments);
     };
-    for (const event of ['timeupdate','playing','pause','seeked','ratechange','resize']) {
-        document.addEventListener(event, e => { if (e.target instanceof HTMLVideoElement) refresh(); }, true);
+    for (const name of ['timeupdate','playing','pause','seeked','ratechange','resize']) {
+        document.addEventListener(name,e=>{if (e.target instanceof HTMLVideoElement) refresh();},true);
     }
-    document.addEventListener('ended', e => { if (e.target instanceof HTMLVideoElement) cleanup(); }, true);
-    document.addEventListener('fullscreenchange', refresh);
-    window.addEventListener('resize', refresh);
-    window.addEventListener('pagehide', () => { state = undefined; cleanup(); });
+    document.addEventListener('ended',e=>{if (e.target===video()) endPlayback();},true);
+    document.addEventListener('fullscreenchange',()=>{releaseGraphics();refresh();placePanel();});
+    window.addEventListener('resize',()=>{refresh();placePanel();});
+    window.visualViewport?.addEventListener('resize',placePanel);
+    window.addEventListener('danmaku-settings-changed',()=>{if (state) readPolicy(state);});
+    window.addEventListener('pagehide',endPlayback);
 })();

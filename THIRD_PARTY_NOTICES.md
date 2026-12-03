@@ -1,6 +1,6 @@
 # Third-party software
 
-The Jellyfin Web script in `vendor/jellyfin-danmaku/ede.user.js` is based on version 1.62.0 of Izumiko/jellyfin-danmaku. The upstream distribution commit is `05b7d05999e787b8e7999374e662c529e850b793`. Its original SHA-256 is `629e8f42d5ba4c2715d290dcc53b6d855d7bcba49e261aedc64a43caaf750d58`. The script retains upstream authorship. The original MIT license is in `vendor/jellyfin-danmaku/LICENSE`. [Upstream distribution](https://github.com/Izumiko/jellyfin-danmaku/blob/05b7d05999e787b8e7999374e662c529e850b793/ede.user.js)
+The Jellyfin Web script in `vendor/jellyfin-danmaku/ede.user.js` is based on version 1.62.0 of Izumiko/jellyfin-danmaku. The upstream distribution commit is `05b7d05999e787b8e7999374e662c529e850b793`. Its original SHA-256 is `629e8f42d5ba4c2715d290dcc53b6d855d7bcba49e261aedc64a43caaf750d58`. The adaptation retains the upstream renderer and filtering logic. The Jellyfin plug-in supplies the player controls, group comments and server-side source resolution. The original MIT license is in `vendor/jellyfin-danmaku/LICENSE`. [Upstream distribution](https://github.com/Izumiko/jellyfin-danmaku/blob/05b7d05999e787b8e7999374e662c529e850b793/ede.user.js)
 
 The script includes Danmaku by Zhenye Wei. Its MIT license follows. [Danmaku v2.0.10](https://github.com/weizhenye/Danmaku/tree/v2.0.10)
 

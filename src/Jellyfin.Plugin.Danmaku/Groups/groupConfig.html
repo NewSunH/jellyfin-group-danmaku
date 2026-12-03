@@ -1,15 +1,56 @@
 <!doctype html>
-<html lang="zh">
-<head><title>Danmaku</title></head>
+<html lang="zh-CN">
+<head><title>弹幕</title></head>
 <body>
 <div id="DanmakuGroupConfig" data-role="page" class="page type-interior pluginConfigurationPage">
     <div data-role="content"><div class="content-primary">
-        <h2>群组弹幕</h2>
-        <form>
-            <p>勾选可以在媒体库中发送和查看群内弹幕的账号。首次安装时群组为空。</p>
-            <fieldset><legend>群成员</legend><div class="danmaku-members"></div></fieldset>
-            <p><button is="emby-button" class="raised button-submit" type="submit" disabled>保存成员</button></p>
-            <p role="status"></p>
+        <h1>弹幕</h1>
+        <form data-section="mode">
+            <h2>播放模式</h2>
+            <div class="selectContainer">
+                <label for="dm-mode">服务器允许的弹幕</label>
+                <select is="emby-select" id="dm-mode">
+                    <option value="all">站内和外部弹幕</option>
+                    <option value="internal">仅站内弹幕</option>
+                    <option value="off">关闭弹幕</option>
+                </select>
+            </div>
+            <button is="emby-button" type="submit" class="raised button-submit" disabled>保存播放模式</button>
+            <p role="status" aria-live="polite"></p>
+        </form>
+        <form data-section="members">
+            <h2>站内成员</h2>
+            <p>选中的账号可在自己有权观看的影片里发布和查看站内弹幕。</p>
+            <fieldset><legend>允许的账号</legend><div class="danmaku-members"></div></fieldset>
+            <button is="emby-button" type="submit" class="raised button-submit" disabled>保存成员</button>
+            <p role="status" aria-live="polite"></p>
+        </form>
+        <form data-section="provider" autocomplete="off">
+            <h2>自动匹配服务</h2>
+            <p>使用 Jellyfin 中的片名、年份和季集信息匹配弹幕。服务地址可填写弹弹play或兼容服务的地址。</p>
+            <div class="inputContainer"><label for="dm-provider">服务地址</label><input is="emby-input" type="url" id="dm-provider" placeholder="https://api.dandanplay.net"></div>
+            <div class="inputContainer"><label for="dm-app-id">App ID（按服务要求填写）</label><input is="emby-input" id="dm-app-id"></div>
+            <div class="inputContainer"><label for="dm-app-secret">App Secret</label><input is="emby-input" type="password" id="dm-app-secret" autocomplete="new-password"></div>
+            <label><input type="checkbox" id="dm-clear-secret"> 清除已保存的密钥</label>
+            <p><button is="emby-button" type="submit" class="raised button-submit" disabled>保存匹配服务</button></p>
+            <p role="status" aria-live="polite"></p>
+        </form>
+        <form data-section="override" autocomplete="off">
+            <h2>为单部影片或单集指定来源</h2>
+            <div class="inputContainer"><label for="dm-search">媒体库片名</label><input is="emby-input" id="dm-search" type="search" placeholder="搜索电影、剧集或系列"></div>
+            <button is="emby-button" class="raised" type="button" data-action="search">搜索媒体库</button>
+            <div class="selectContainer"><label for="dm-item">搜索结果</label><select is="emby-select" id="dm-item"><option value="">选择条目</option></select></div>
+            <div class="selectContainer" data-episodes hidden><label for="dm-episode">集数</label><select is="emby-select" id="dm-episode"></select></div>
+            <fieldset data-source-controls disabled>
+                <legend>指定来源</legend>
+                <div class="selectContainer"><label for="dm-kind">来源类型</label><select is="emby-select" id="dm-kind"><option value="dandanplay">已配置服务的节目编号</option><option value="bilibili">哔哩哔哩 CID</option></select></div>
+                <div class="inputContainer"><label for="dm-source-id">节目编号或 CID</label><input is="emby-input" type="text" inputmode="numeric" id="dm-source-id" pattern="[0-9]+"></div>
+                <button is="emby-button" class="raised" type="button" data-action="candidates">查找候选弹幕</button>
+                <select is="emby-select" id="dm-candidates" aria-label="弹幕候选" hidden></select>
+                <p><button is="emby-button" type="submit" class="raised button-submit">保存指定来源</button>
+                   <button is="emby-button" class="raised" type="button" data-action="clear">恢复自动匹配</button></p>
+            </fieldset>
+            <p role="status" aria-live="polite"></p>
         </form>
     </div></div>
 </div>

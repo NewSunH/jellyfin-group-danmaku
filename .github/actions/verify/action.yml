@@ -10,6 +10,9 @@ runs:
     - uses: actions/setup-dotnet@v5
       with:
         dotnet-version: 10.0.x
+    - name: Check series and episode matching
+      shell: bash
+      run: dotnet run --project tests/Sources/Matcher/Matcher.csproj -c Release
     - name: Publish and package
       id: build
       shell: bash

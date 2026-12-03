@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Net;
 using System.Text;
 using MediaBrowser.Common.Net;
 using MediaBrowser.Controller.Configuration;
@@ -16,6 +18,16 @@ public sealed class WebClientStartupFilter(
     IConfiguration configuration,
     ClientScript clientScript) : IStartupFilter
 {
+    private readonly string? defaultWebCulture = ReadWebCulture();
+
+    private static string? ReadWebCulture()
+    {
+        var value = Environment.GetEnvironmentVariable("DANMAKU_DEFAULT_WEB_CULTURE");
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        try { return CultureInfo.GetCultureInfo(value.Trim()).Name; }
+        catch (CultureNotFoundException) { return null; }
+    }
+
     public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next)
     {
         return app =>
@@ -90,6 +102,13 @@ public sealed class WebClientStartupFilter(
             && !response.Headers.ContainsKey(HeaderNames.ContentEncoding))
         {
             var html = Encoding.UTF8.GetString(buffer.GetBuffer(), 0, checked((int)buffer.Length));
+            if (defaultWebCulture is { Length: > 0 })
+            {
+                var root = html.IndexOf("<html", StringComparison.OrdinalIgnoreCase);
+                var endTag = root < 0 ? -1 : html.IndexOf('>', root);
+                if (endTag > root && !html.AsSpan(root, endTag - root).Contains("data-culture", StringComparison.OrdinalIgnoreCase))
+                    html = html.Insert(root + 5, $" data-culture=\"{WebUtility.HtmlEncode(defaultWebCulture)}\"");
+            }
             var end = html.LastIndexOf("</body>", StringComparison.OrdinalIgnoreCase);
             if (end >= 0)
             {

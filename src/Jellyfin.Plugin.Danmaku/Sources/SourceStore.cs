@@ -1,0 +1,118 @@
+using System.Text.Json;
+using MediaBrowser.Common.Configuration;
+using MediaBrowser.Controller;
+using MediaBrowser.Controller.Plugins;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace Jellyfin.Plugin.Danmaku.Sources;
+
+public sealed class SourceRegistration : IPluginServiceRegistrator
+{
+    public void RegisterServices(IServiceCollection services, IServerApplicationHost applicationHost)
+    {
+        services.AddSingleton<SourceStore>();
+        services.AddSingleton<SourceResolver>();
+    }
+}
+
+// Custom services may put a token in their API root. Only administrators can
+// read this setting. The official application secret never leaves this store.
+public sealed record ProviderSettings(string BaseUrl = "", string AppId = "", string AppSecret = "")
+{
+    internal bool Official => Uri.TryCreate(BaseUrl, UriKind.Absolute, out var url)
+        && url.Scheme == "https" && url.IsDefaultPort && url.Host.Equals("api.dandanplay.net", StringComparison.OrdinalIgnoreCase);
+
+    internal Uri ApiRoot()
+    {
+        var root = new Uri(BaseUrl.TrimEnd('/') + "/");
+        // Misaka-style endpoints contain a private /api/v1/{token} prefix.
+        return root.AbsolutePath.Contains("/api/", StringComparison.OrdinalIgnoreCase) ? root : new Uri(root, "api/v2/");
+    }
+}
+
+public sealed record SourceOverride(long? EpisodeId = null, string Kind = "dandanplay");
+public sealed record SourceSnapshot(ProviderSettings Provider, SourceOverride Override, long Revision);
+public sealed record ProviderUpdate(string BaseUrl, string? AppId, string? AppSecret);
+internal sealed record SourceFile(ProviderSettings Provider, Dictionary<Guid, SourceOverride> Overrides);
+
+public sealed class SourceStore(IApplicationPaths paths)
+{
+    private readonly string directory = Path.Combine(paths.DataPath, "danmaku-sources");
+    private readonly object gate = new();
+    private SourceFile? file;
+    private long revision;
+
+    private SourceFile Current
+    {
+        get
+        {
+            if (file is not null) return file;
+            var path = Path.Combine(directory, "sources.json");
+            if (!File.Exists(path)) return file = new(new(), []);
+            using var stream = File.OpenRead(path);
+            return file = JsonSerializer.Deserialize<SourceFile>(stream) ?? throw new InvalidDataException("Invalid source settings");
+        }
+    }
+
+    public SourceSnapshot Read(Guid item)
+    {
+        lock (gate)
+        {
+            var state = Current;
+            return new(state.Provider, state.Overrides.GetValueOrDefault(item) ?? new(), revision);
+        }
+    }
+
+    public bool UpdateProvider(ProviderUpdate update)
+    {
+        var address = (update.BaseUrl ?? "").Trim().TrimEnd('/');
+        var appId = (update.AppId ?? "").Trim();
+        if (address.Length > 2048 || appId.Length > 200 || update.AppSecret?.Length > 1024
+            || appId.Any(char.IsControl) || update.AppSecret?.Any(char.IsControl) == true) return false;
+        if (address.Length != 0 && (!Uri.TryCreate(address, UriKind.Absolute, out var uri)
+            || uri.Scheme is not ("http" or "https") || uri.Host.Length == 0 || uri.Query.Length != 0
+            || uri.Fragment.Length != 0 || uri.UserInfo.Length != 0 || address.Any(char.IsWhiteSpace))) return false;
+        lock (gate)
+        {
+            var old = Current;
+            var secret = update.AppSecret ?? (old.Provider.BaseUrl == address && old.Provider.AppId == appId ? old.Provider.AppSecret : "");
+            var settings = new ProviderSettings(address, appId, secret);
+            if (!settings.Official && (appId.Length != 0 || secret.Length != 0)) return false;
+            Save(old with { Provider = settings });
+        }
+        return true;
+    }
+
+    public void UpdateOverride(Guid item, SourceOverride value)
+    {
+        lock (gate)
+        {
+            var old = Current;
+            var mappings = new Dictionary<Guid, SourceOverride>(old.Overrides);
+            if (value.EpisodeId.HasValue) mappings[item] = value;
+            else mappings.Remove(item);
+            Save(old with { Overrides = mappings });
+        }
+    }
+
+    private void Save(SourceFile next)
+    {
+        Directory.CreateDirectory(directory);
+        var path = Path.Combine(directory, "sources.json");
+        var temp = Path.Combine(directory, "." + Guid.NewGuid().ToString("N") + ".tmp");
+        try
+        {
+            var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
+            if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            using (var stream = new FileStream(temp, options))
+            {
+                JsonSerializer.Serialize(stream, next);
+                stream.Flush(true);
+            }
+            File.Move(temp, path, true);
+            file = next;
+            revision++;
+        }
+        finally { File.Delete(temp); }
+    }
+}

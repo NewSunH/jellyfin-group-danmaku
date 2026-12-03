@@ -13,7 +13,7 @@ namespace Jellyfin.Plugin.Danmaku.Groups;
 [Authorize]
 [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
 [Route("Danmaku/Group")]
-public sealed class GroupController(GroupStore store, IUserManager users, ILibraryManager library, IMediaSourceManager sources) : ControllerBase
+public sealed class GroupController(GroupStore store, IUserManager users, ILibraryManager library, IMediaSourceManager sources, DanmakuSettingsStore settings) : ControllerBase
 {
     [HttpGet("Members")]
     [Authorize(Policy = Policies.RequiresElevation)]
@@ -57,7 +57,7 @@ public sealed class GroupController(GroupStore store, IUserManager users, ILibra
         source = null;
         // Jellyfin's authentication handler sets this claim for a signed-in user.
         if (!Guid.TryParse(User.FindFirst("Jellyfin-UserId")?.Value, out author) || author == Guid.Empty
-            || !store.Includes(author)) return Forbid();
+            || settings.Mode == "off" || !store.Includes(author)) return Forbid();
         var user = users.GetUserById(author);
         if (user is null) return Forbid();
         var video = library.GetItemById<Video>(itemId, user);

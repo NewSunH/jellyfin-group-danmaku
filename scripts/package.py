@@ -59,8 +59,8 @@ def manifest(archive, repository, tag, previous, out):
         "guid": GUID,
         "name": "Danmaku",
         "owner": owner,
-        "overview": "Display danmaku and share timed comments with your group.",
-        "description": "Adds an overlay and private group comments to Jellyfin Web.",
+        "overview": "在 Jellyfin Web 观看弹幕，和站内成员按播放时间留言。",
+        "description": "支持全站和个人显示开关、自动按媒体元数据匹配、管理员指定来源，以及站内成员投稿和回放。",
         "category": "General",
         "versions": [],
     }

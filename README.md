@@ -1,13 +1,13 @@
 # Jellyfin Group Danmaku
 
-给 Jellyfin Web 加上滚动弹幕。管理员在服务器安装一次，群成员登录自己的 Jellyfin 账号就能在播放时间轴上留言，其他成员以后播放同一版本时会看到。网页同时保留 Izumiko 的外部弹幕匹配、屏蔽、密度和时间偏移设置。
+给 Jellyfin Web 加上滚动弹幕。管理员在服务器安装一次，群成员登录自己的 Jellyfin 账号就能在播放时间轴上留言，其他成员以后播放同一版本时会看到。同一个播放面板可以切换弹幕来源、调节外观、屏蔽内容或发送站内弹幕。
 
 ## 安装
 
 1. 在 Jellyfin 管理控制台打开 **插件 → 存储库 → 添加**。名称可填 `Group Danmaku`，地址填下方的仓库清单地址。
 2. 回到插件目录安装由 **NewSunH** 发布的 **Danmaku**，重启 Jellyfin，并确认插件状态为 **Active**。
-3. 打开 **控制台 → 插件 → Danmaku**，勾选群成员并保存。初始成员列表为空，管理员本人也需要勾选才能观看和发送群弹幕。
-4. 刷新服务器提供的 Jellyfin 网页，播放一部有权观看的影片，显示控制栏，点击 **群弹幕** 输入文字。用另一个已勾选账号重新打开同一版本，在相同时间点可以看到这条弹幕。
+3. 打开 **控制台 → 插件 → Danmaku**，选择服务器允许的播放模式，勾选站内成员并保存。初始成员列表为空，管理员本人也需要勾选才能观看和发送群弹幕。
+4. 刷新服务器提供的 Jellyfin 网页，播放一部有权观看的影片，显示控制栏，点击 **弹幕显示与发送**，在“发送站内弹幕”下输入文字后发送。用另一个已勾选账号重新打开同一版本，在相同时间点可以看到这条弹幕。
 
 ```text
 https://github.com/NewSunH/jellyfin-group-danmaku/releases/latest/download/manifest.json
@@ -18,8 +18,18 @@ https://github.com/NewSunH/jellyfin-group-danmaku/releases/latest/download/manif
 ## 弹幕来源和保存位置
 
 - **群内弹幕**使用一个长期存在的成员列表，按媒体条目、剪辑版本和播放时间保存。读取、投稿都需要当前账号同时具有群成员资格和影片访问权限。内容位于 Jellyfin 数据目录的 `danmaku-group/`。可随数据目录一起备份。本版支持异步回放，重新打开影片会加载最新投稿。
-- **本地 XML** 默认从可选的 `cxfksword/jellyfin-plugin-danmu` 读取。该插件负责匹配和下载 XML；只有群内投稿需求时，安装本项目即可。[XML 下载插件](https://github.com/cxfksword/jellyfin-plugin-danmu)
-- **外部弹幕**可在网页弹幕设置中关闭「使用本地 XML 弹幕」，再配置可访问的弹幕 API 和按需使用的 CORS 代理。开启在线匹配后，片名等匹配信息会发往所选服务。上游原有设置可能保存在浏览器中。群内留言始终走当前服务器的群组接口。
+- **播放模式**分为“站内和外部弹幕”“仅站内弹幕”和“关闭弹幕”。全站上限在插件管理页设置，每位观众可以在播放面板里进一步收紧，个人偏好保存在当前浏览器。仅站内模式跳过外部查找和本地 XML。全站关闭时隐藏播放入口，同时停止提供弹幕读写。
+- **自动匹配**在插件管理页填写弹弹play或兼容服务的 API 地址。官方接口需要 App ID 和 App Secret。服务器为有影片权限的观众按媒体库片名、原名、年份、季集等信息查找，搜索会将匹配所需的片名等信息发给配置的服务。剧集应先正确刮削。可用候选有歧义时留给管理员选择。
+- **指定来源**在插件管理页按片名搜索，选一部电影或某一集。可以查找候选，也可以填写兼容服务的节目编号或哔哩哔哩 CID，保存后对全站生效。“恢复自动匹配”可撤销指定。CID 是对应视频分 P 的编号。选择 CID 可独立于匹配服务使用。部分自托管服务会动态分配节目编号，请为这类服务持久化编号缓存。配置和绑定存放在 Jellyfin 数据目录的 `danmaku-sources/`，备份请按含凭据的数据处理。
+- **本地 XML**可通过同服务器的 XML 插件提供。在允许外部弹幕、且匹配服务未配置、未匹配、候选有歧义或匹配结果没有留言时，播放器尝试读取现有 XML。[XML 下载插件](https://github.com/cxfksword/jellyfin-plugin-danmu)
+
+从 0.1 升级会保留站内成员和历史留言。旧脚本在浏览器保存的显示偏好作为对应设置的默认值。原先的浏览器选源和 CORS 代理由管理员的服务配置、条目绑定接替；升级后请在插件管理页填写需要的来源。新投稿保存在当前 Jellyfin 站内。
+
+## 中文字幕与界面语言
+
+如果 ASS 在 mpv 正常、在 Jellyfin Web 出现方块，先解开随字幕提供的字体包。可以将所需字体放到服务器可读取的目录，在 **控制台 → 播放 → 转码 → 备用字体** 设置该目录并启用备用字体。Docker/Podman 部署要填写容器内路径。在浏览器重新打开影片，选择对应 ASS 轨道。Jellyfin Web 会预加载备用字体，目录总量上限为 20 MB。字体包较大时，可按实际字幕文字取子集并转为 WOFF2。新字幕含有额外字形时需要更新子集。[Jellyfin 字体配置](https://jellyfin.org/docs/general/administration/configuration/#fallback-fonts)
+
+插件支持使用服务器环境变量 `DANMAKU_DEFAULT_WEB_CULTURE=zh-CN` 指定此 Jellyfin Web 的默认语言。修改后重启服务。已在客户端手动选择语言的用户可在 **设置 → 显示 → 显示语言** 选择简体中文。影片标题、简介的语言由媒体库的元数据语言/地区与刮削结果决定。
 
 ## 构建
 
@@ -30,7 +40,7 @@ dotnet publish src/Jellyfin.Plugin.Danmaku/Jellyfin.Plugin.Danmaku.csproj -c Rel
 python3 scripts/package.py zip artifacts/publish artifacts/dist
 ```
 
-CI 从 ZIP 安装插件，启动目标版本的官方 Jellyfin 镜像，检查插件状态、网页入口、配置页、群组权限和留言读写。在装有 Docker、Node、Python 3、curl 和 unzip 的机器上可以运行 `bash scripts/smoke.sh artifacts/dist/Danmaku_0.1.0.0.zip` 复现。[验证工作流](.github/actions/verify/action.yml)
+CI 从 ZIP 安装插件，启动目标版本的官方 Jellyfin 镜像，检查插件状态、网页入口、配置页、三种模式、群组权限、自动匹配及手动覆盖。在装有 Docker、Node、Python 3、curl 和 unzip 的机器上可以运行 `bash scripts/smoke.sh artifacts/dist/Danmaku_0.2.0.0.zip` 复现。[验证工作流](.github/actions/verify/action.yml)
 
 ## 跟进 Jellyfin stable
 
