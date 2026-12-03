@@ -447,7 +447,7 @@
         panel.querySelector('details').hidden=mode==='off';
         panel.querySelectorAll('[data-external]').forEach(el=>{el.hidden=mode!=='all';});
         const status=panel.querySelector('.dmk-feedback');
-        if (mode!=='off' && ctx.member===false) status.textContent=ctx.groupError?'暂时无法读取站内弹幕。':'此账号尚未加入站内弹幕群。';
+        if (mode!=='off' && ctx.member===false) status.textContent=ctx.groupError?'暂时无法读取站内弹幕。':'此账号没有站内弹幕的收发权限。';
         else if (mode==='off' || status.textContent.startsWith('此账号') || status.textContent.startsWith('暂时无法')) status.textContent='';
         const source=panel.querySelector('.dmk-source');
         const info=ctx.sourceState==='loading'?'正在匹配…':sourceLabels[ctx.sourceState] || '';

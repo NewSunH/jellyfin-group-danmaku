@@ -7,12 +7,18 @@ outputs:
 runs:
   using: composite
   steps:
+    - name: Check rolling danmaku motion and pixel alignment
+      shell: bash
+      run: node tests/Rendering/motion.mjs
     - uses: actions/setup-dotnet@v5
       with:
         dotnet-version: 10.0.x
     - name: Check series and episode matching
       shell: bash
       run: dotnet run --project tests/Sources/Matcher/Matcher.csproj -c Release
+    - name: Check upgrades from earlier group membership settings
+      shell: bash
+      run: dotnet run --project tests/Groups/Membership/Membership.csproj -c Release
     - name: Publish and package
       id: build
       shell: bash

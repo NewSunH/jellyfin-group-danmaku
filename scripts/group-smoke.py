@@ -99,36 +99,56 @@ def exercise(port, expected_name):
     assert all(field in config for field in [b"DanmakuGroupConfig", b"dm-mode", b"dm-provider", b"dm-source-id"])
     item, source = find_movie(admin)
 
-    users = {}
-    for name in ("sender", "reader", "outsider"):
+    def create_user(name):
         password = secrets.token_urlsafe(24)
         user = admin.call("POST", "/Users/New", {"Name": name, "Password": password})
         session = Session(base)
         session.login(name, password)
-        users[name] = user["Id"], session
-    a_id, sender = users["sender"]
-    b_id, reader = users["reader"]
-    _, outsider = users["outsider"]
+        return user["Id"], session
+
+    membership = "/Danmaku/Group/MembershipPolicy"
+    assert admin.call("GET", membership) == {"mode": "denylist", "userIds": []}
+    a_id, sender = create_user("sender")
+    outsider_id, outsider = create_user("outsider")
     members = "/Danmaku/Group/Members"
     comments = f"/Danmaku/Group/Items/{item}/Comments"
     url = comments + "?" + urlencode({"mediaSourceId": source})
-    reader.call("GET", members, expected=403)
-    admin.call("PUT", members, [a_id, b_id], expected=204)
+    assert sender.call("GET", url) == outsider.call("GET", url) == []
+    Session(base).call("GET", membership, expected=401)
+    outsider.call("GET", membership, expected=403)
+    outsider.call("PUT", membership, {"mode": "denylist", "userIds": []}, expected=403)
+    admin.call("PUT", membership, {"mode": "invalid", "userIds": []}, expected=400)
+    admin.call("PUT", membership, {"mode": "denylist", "userIds": [str(uuid.uuid4())]}, expected=400)
+    admin.call("PUT", membership, {"mode": "denylist", "userIds": [outsider_id]}, expected=204)
+    b_id, reader = create_user("reader")
     payload = {"id": str(uuid.uuid4()), "positionMs": 1000, "text": "A timed group comment"}
     comment = sender.call("POST", url, payload)
     assert comment["positionMs"] == 1000 and comment["text"] == payload["text"]
     assert sender.call("POST", url, payload) == comment, "A retry must be idempotent"
-    assert reader.call("GET", url) == [comment], "Another member must receive exactly one comment"
+    assert reader.call("GET", url) == [comment], "Accounts created later must inherit the denylist"
     outsider.call("GET", url, expected=403)
     outsider.call("POST", url, payload, expected=403)
     Session(base).call("GET", url, expected=401)
+    Session(base).call("POST", url, payload, expected=401)
     sender.call("GET", comments + "?mediaSourceId=missing", expected=404)
+    reader.call("GET", members, expected=403)
+    effective = {uuid.UUID(i) for i in admin.call("GET", members)}
+    assert uuid.UUID(a_id) in effective and uuid.UUID(b_id) in effective and uuid.UUID(outsider_id) not in effective
+    admin.call("PUT", membership, {"mode": "allowlist", "userIds": []}, expected=204)
+    for session in (admin, sender, outsider):
+        session.call("GET", url, expected=403)
+    sender.call("POST", url, payload, expected=403)
+    admin.call("PUT", membership, {"mode": "allowlist", "userIds": [a_id, b_id]}, expected=204)
+    assert reader.call("GET", url) == [comment]
+    outsider.call("GET", url, expected=403)
     policy = admin.call("GET", f"/Users/{b_id}")["Policy"]
     policy.update(EnableAllFolders=False, EnabledFolders=[], BlockedMediaFolders=[])
     admin.call("POST", f"/Users/{b_id}/Policy", policy, expected=204)
     reader.call("GET", url, expected=404)
     reader.call("POST", url, payload, expected=404)
     admin.call("PUT", members, [a_id], expected=204)
+    saved = admin.call("GET", membership)
+    assert saved["mode"] == "allowlist" and [uuid.UUID(id_) for id_ in saved["userIds"]] == [uuid.UUID(a_id)]
     reader.call("GET", url, expected=403)
     assert sender.call("GET", url) == [comment]
     settings = "/Danmaku/Settings"
@@ -143,7 +163,7 @@ def exercise(port, expected_name):
     admin.call("PUT", settings, {"mode": "all"}, expected=204)
     check = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tests/Sources/check.py"))
     check["check_sources"](admin, sender, outsider, item)
-    print("Verified timed replay, retries, nonmembers, authentication, library access, source and revocation.")
+    print("Verified new-account defaults, denylist, allowlist, legacy membership, library access, and timed replay.")
 
 
 if __name__ == "__main__":

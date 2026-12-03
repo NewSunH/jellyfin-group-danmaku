@@ -20,9 +20,26 @@
         </form>
         <form data-section="members">
             <h2>站内成员</h2>
-            <p>选中的账号可在自己有权观看的影片里发布和查看站内弹幕。</p>
-            <fieldset><legend>允许的账号</legend><div class="danmaku-members"></div></fieldset>
-            <button is="emby-button" type="submit" class="raised button-submit" disabled>保存成员</button>
+            <p>成员可在自己有权观看的影片里查看和发送站内弹幕。</p>
+            <fieldset data-member-editor disabled>
+                <legend>成员规则</legend>
+                <div class="selectContainer">
+                    <label for="dm-member-mode">名单模式</label>
+                    <select is="emby-select" id="dm-member-mode" aria-describedby="dm-member-hint">
+                        <option value="allowlist">白名单（仅允许勾选的账号）</option>
+                        <option value="denylist">黑名单（排除勾选的账号）</option>
+                    </select>
+                </div>
+                <p id="dm-member-hint"></p>
+                <fieldset>
+                    <legend data-member-legend>允许的账号</legend>
+                    <button is="emby-button" type="button" class="raised" data-select="all">全选</button>
+                    <button is="emby-button" type="button" class="raised" data-select="none">清空</button>
+                    <div class="danmaku-members"></div>
+                </fieldset>
+                <p id="dm-member-summary" aria-live="polite" aria-atomic="true"></p>
+            </fieldset>
+            <button is="emby-button" type="submit" class="raised button-submit" disabled>保存成员规则</button>
             <p role="status" aria-live="polite"></p>
         </form>
         <form data-section="provider" autocomplete="off">

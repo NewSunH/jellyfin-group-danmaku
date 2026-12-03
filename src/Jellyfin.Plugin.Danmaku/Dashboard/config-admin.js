@@ -38,6 +38,101 @@
         return [item.SeriesName, 'S' + season + 'E' + episode, item.Name].filter(Boolean).join(' · ');
     }
 
+    async function configureMembers(form, get, signal) {
+        const endpoint = 'Danmaku/Group/MembershipPolicy';
+        const editor = form.querySelector('[data-member-editor]');
+        const mode = form.querySelector('#dm-member-mode');
+        const list = form.querySelector('.danmaku-members');
+        const save = form.querySelector('[type="submit"]');
+        const summary = form.querySelector('#dm-member-summary');
+        const checkboxes = [];
+        const selectedIds = () => checkboxes.filter(input => input.checked).map(input => input.value);
+        const draft = () => ({mode:mode.value, userIds:selectedIds()});
+        let saved;
+
+        editor.disabled = save.disabled = true;
+        form.onsubmit = event => event.preventDefault();
+        list.replaceChildren();
+        summary.textContent = '';
+        message(form, '正在读取成员规则…');
+        try {
+            const [users, policy] = await Promise.all([get('Users'), get(endpoint)]);
+            if (signal.aborted) return;
+            if (!['allowlist','denylist'].includes(policy.mode) || !Array.isArray(policy.userIds))
+                throw Error('服务器返回的成员规则无效。');
+            mode.value = policy.mode;
+            const normalize = id => id.replace(/-/g, '').toLowerCase();
+            const selected = new Set(policy.userIds.map(normalize));
+            for (const user of users) {
+                const label = document.createElement('label');
+                label.style.cssText = 'display:inline-flex;align-items:center;gap:.4em;padding:.5em 1em .5em 0';
+                const input = document.createElement('input');
+                input.type = 'checkbox';
+                input.value = user.Id;
+                input.checked = selected.has(normalize(user.Id));
+                label.append(input, document.createTextNode(user.Name));
+                list.append(label);
+                checkboxes.push(input);
+            }
+            saved = JSON.stringify(draft());
+        } catch (error) {
+            if (!signal.aborted) message(form, error.message);
+            return;
+        }
+
+        function updateSummary() {
+            const allowlist = mode.value === 'allowlist';
+            const selected = selectedIds().length;
+            const allowed = allowlist ? selected : checkboxes.length - selected;
+            const changed = JSON.stringify(draft()) !== saved;
+            form.querySelector('[data-member-legend]').textContent = allowlist ? '允许的账号' : '排除的账号';
+            form.querySelector('#dm-member-hint').textContent = allowlist
+                ? '新账号需要加入白名单。名单为空时，所有账号都不能收发站内弹幕。'
+                : '新账号默认可以收发站内弹幕。名单为空时，所有账号都可以收发。';
+            summary.textContent = '已勾选 ' + selected + ' 个账号，' + allowed + ' / ' + checkboxes.length
+                + ' 个现有账号可收发站内弹幕。' + (changed ? '更改尚未保存。' : '');
+            save.disabled = !changed;
+        }
+        editor.disabled = false;
+        message(form, '');
+        updateSummary();
+        let previousMode = mode.value;
+        mode.onchange = () => {
+            if (mode.value === previousMode) return;
+            previousMode = mode.value;
+            // Checked means allowed in one mode and excluded in the other. Preserve
+            // each existing account's draft access when changing the default for new users.
+            for (const input of checkboxes) input.checked = !input.checked;
+            message(form, '已转换名单，现有账号的收发资格保持一致。');
+            updateSummary();
+        };
+        list.onchange = () => { message(form, ''); updateSummary(); };
+        for (const button of form.querySelectorAll('[data-select]')) {
+            button.onclick = () => {
+                for (const input of checkboxes) input.checked = button.dataset.select === 'all';
+                message(form, '');
+                updateSummary();
+            };
+        }
+        form.onsubmit = async event => {
+            event.preventDefault();
+            if (save.disabled) return;
+            const policy = draft();
+            editor.disabled = save.disabled = true;
+            try {
+                await get(endpoint, null, policy);
+                if (!signal.aborted) {
+                    saved = JSON.stringify(policy);
+                    message(form, '已保存成员规则。');
+                }
+            } catch (error) {
+                if (!signal.aborted) message(form, error.message);
+            } finally {
+                if (!signal.aborted) { editor.disabled = false; updateSummary(); }
+            }
+        };
+    }
+
     function configureOverrides(form, get) {
         const search = form.querySelector('#dm-search');
         const results = form.querySelector('#dm-item');
@@ -160,26 +255,7 @@
             message(mode,'已保存播放模式。');
         });
 
-        const members = section('members');
-        const list = members.querySelector('.danmaku-members');
-        load(members, async () => {
-            const [users, enrolled] = await Promise.all([get('Users'),get('Danmaku/Group/Members')]);
-            const selected = new Set(enrolled.map(s=>s.replace(/-/g,'').toLowerCase()));
-            list.replaceChildren();
-            for (const user of users) {
-                const label = document.createElement('label');
-                label.style.cssText = 'display:inline-flex;align-items:center;gap:.4em;padding:.5em 1em .5em 0';
-                const input = document.createElement('input');
-                input.type = 'checkbox'; input.value = user.Id;
-                input.checked = selected.has(user.Id.replace(/-/g,'').toLowerCase());
-                label.append(input,document.createTextNode(user.Name));
-                list.append(label);
-            }
-        });
-        onSubmit(members,async () => {
-            await get('Danmaku/Group/Members',null,Array.from(list.querySelectorAll(':checked'), e=>e.value));
-            message(members,'已保存站内成员。');
-        });
+        configureMembers(section('members'), get, controller.signal);
 
         const form = section('provider');
         const base = form.querySelector('#dm-provider');

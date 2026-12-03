@@ -17,15 +17,32 @@ public sealed class GroupController(GroupStore store, IUserManager users, ILibra
 {
     [HttpGet("Members")]
     [Authorize(Policy = Policies.RequiresElevation)]
-    public ActionResult<Guid[]> GetMembers() => store.GetMembers();
+    public ActionResult<Guid[]> GetMembers()
+    {
+        var policy = store.GetPolicy();
+        return policy.Mode == GroupMembershipPolicy.Allowlist
+            ? policy.UserIds
+            : users.GetUsersIds().Except(policy.UserIds).Order().ToArray();
+    }
 
     [HttpPut("Members")]
     [Authorize(Policy = Policies.RequiresElevation)]
     public IActionResult SetMembers([FromBody] Guid[] userIds)
+        => SetMembershipPolicy(new GroupMembershipPolicy(GroupMembershipPolicy.Allowlist, userIds));
+
+    [HttpGet("MembershipPolicy")]
+    [Authorize(Policy = Policies.RequiresElevation)]
+    public ActionResult<GroupMembershipPolicy> GetMembershipPolicy() => store.GetPolicy();
+
+    [HttpPut("MembershipPolicy")]
+    [Authorize(Policy = Policies.RequiresElevation)]
+    public IActionResult SetMembershipPolicy([FromBody] GroupMembershipPolicy policy)
     {
-        if (userIds.Any(id => id == Guid.Empty || users.GetUserById(id) is null))
+        if (policy.Mode is not (GroupMembershipPolicy.Allowlist or GroupMembershipPolicy.Denylist) || policy.UserIds is null)
+            return BadRequest("Expected a membership mode and a list of user ids.");
+        if (policy.UserIds.Distinct().Any(id => id == Guid.Empty || users.GetUserById(id) is null))
             return BadRequest("Unknown Jellyfin user.");
-        store.SetMembers(userIds);
+        store.SetPolicy(policy);
         return NoContent();
     }
 
