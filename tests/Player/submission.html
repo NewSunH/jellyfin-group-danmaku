@@ -91,7 +91,8 @@ async function checkControlLifecycle() {
     await wait(30);
     const first=videoOsd();
     document.body.append(first);
-    await until(()=>mountedButton(first),'no button when the OSD mounts after playback initialization');
+    await until(()=>first.querySelector('#danmakuControl'),'no button when the OSD mounts after playback initialization');
+    check(mountedButton(first),'button was mounted outside the tools beside subtitles');
 
     const toolbar=first.querySelector('.videoOsdBottom');
     toolbar.replaceWith(videoOsd().querySelector('.videoOsdBottom'));
