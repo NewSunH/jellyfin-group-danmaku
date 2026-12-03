@@ -1,0 +1,128 @@
+"""Exercise the group API on the fresh loopback container created by smoke.sh."""
+
+import json
+import secrets
+import sys
+import time
+import uuid
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+
+class Session:
+    def __init__(self, base):
+        self.base = base
+        self.device = uuid.uuid4().hex
+        self.token = None
+
+    def call(self, method, path, body=None, expected=200, raw=False):
+        auth = f'MediaBrowser Client="Danmaku CI", Device="Runner", DeviceId="{self.device}", Version="1"'
+        if self.token:
+            auth += f', Token="{self.token}"'
+        request = Request(self.base + path, method=method,
+                          headers={"Authorization": auth, "Content-Type": "application/json"},
+                          data=json.dumps(body).encode() if body is not None else None)
+        try:
+            with urlopen(request, timeout=15) as response:
+                status, data = response.status, response.read()
+        except HTTPError as error:
+            status, data = error.code, b""
+        if status != expected:
+            raise RuntimeError(f"{method} {path.partition('?')[0]} returned {status}, expected {expected}")
+        if raw:
+            return data
+        return json.loads(data) if data else None
+
+    def login(self, name, password):
+        response = self.call("POST", "/Users/AuthenticateByName", {"Username": name, "Pw": password})
+        self.token = response["AccessToken"]
+
+
+def wait_for_wizard(admin, expected_name):
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        try:
+            info = admin.call("GET", "/System/Info/Public")
+        except (URLError, RuntimeError, TimeoutError):
+            time.sleep(1)
+            continue
+        if "StartupWizardCompleted" in info:
+            if info["StartupWizardCompleted"] is not False or info["ServerName"] != expected_name:
+                raise RuntimeError("Group test requires its own unconfigured, ephemeral Jellyfin container")
+            return
+        time.sleep(1)
+    raise RuntimeError("Jellyfin did not finish initializing the setup wizard")
+
+
+def find_movie(admin):
+    options = {"TypeOptions": [{"Type": "Movie", "MetadataFetchers": [], "ImageFetchers": []}],
+               "EnableInternetProviders": False, "DisabledSubtitleFetchers": []}
+    params = urlencode({"name": "Danmaku CI", "collectionType": "movies", "paths": "/tmp/danmaku-ci-media",
+                        "refreshLibrary": "true"})
+    admin.call("POST", "/Library/VirtualFolders?" + params, {"LibraryOptions": options}, expected=204)
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        rows = admin.call("GET", "/Items?Recursive=true&IncludeItemTypes=Movie&Fields=MediaSources")["Items"]
+        for item in rows:
+            if item.get("MediaSources") and item["MediaSources"][0].get("RunTimeTicks"):
+                return item["Id"], item["MediaSources"][0]["Id"]
+        time.sleep(1)
+    raise RuntimeError("The generated movie was not indexed with its media source")
+
+
+def exercise(port, expected_name):
+    if not expected_name.startswith("danmaku-ci-"):
+        raise ValueError("Expected an ephemeral CI container name")
+    base = f"http://127.0.0.1:{int(port)}"
+    admin = Session(base)
+    wait_for_wizard(admin, expected_name)
+    admin.call("GET", "/Startup/User")
+    password = secrets.token_urlsafe(24)
+    admin.call("POST", "/Startup/User", {"Name": "ci-admin", "Password": password}, expected=204)
+    admin.call("POST", "/Startup/Complete", expected=204)
+    admin.login("ci-admin", password)
+    plugins = admin.call("GET", "/Plugins")
+    match = [p for p in plugins if uuid.UUID(p["Id"]) == uuid.UUID("eacf6d84-f801-414b-b699-10aa9c6d72e4")]
+    assert len(match) == 1 and match[0]["Status"] == "Active", "Jellyfin must report an active Danmaku plug-in"
+    config = admin.call("GET", "/web/ConfigurationPage?name=Danmaku", raw=True)
+    assert b'DanmakuGroupConfig' in config, "Expected the embedded membership configuration page"
+    item, source = find_movie(admin)
+
+    users = {}
+    for name in ("sender", "reader", "outsider"):
+        password = secrets.token_urlsafe(24)
+        user = admin.call("POST", "/Users/New", {"Name": name, "Password": password})
+        session = Session(base)
+        session.login(name, password)
+        users[name] = user["Id"], session
+    a_id, sender = users["sender"]
+    b_id, reader = users["reader"]
+    _, outsider = users["outsider"]
+    members = "/Danmaku/Group/Members"
+    comments = f"/Danmaku/Group/Items/{item}/Comments"
+    url = comments + "?" + urlencode({"mediaSourceId": source})
+    reader.call("GET", members, expected=403)
+    admin.call("PUT", members, [a_id, b_id], expected=204)
+    payload = {"id": str(uuid.uuid4()), "positionMs": 1000, "text": "A timed group comment"}
+    comment = sender.call("POST", url, payload)
+    assert comment["positionMs"] == 1000 and comment["text"] == payload["text"]
+    assert sender.call("POST", url, payload) == comment, "A retry must be idempotent"
+    assert reader.call("GET", url) == [comment], "Another member must receive exactly one comment"
+    outsider.call("GET", url, expected=403)
+    outsider.call("POST", url, payload, expected=403)
+    Session(base).call("GET", url, expected=401)
+    sender.call("GET", comments + "?mediaSourceId=missing", expected=404)
+    policy = admin.call("GET", f"/Users/{b_id}")["Policy"]
+    policy.update(EnableAllFolders=False, EnabledFolders=[], BlockedMediaFolders=[])
+    admin.call("POST", f"/Users/{b_id}/Policy", policy, expected=204)
+    reader.call("GET", url, expected=404)
+    reader.call("POST", url, payload, expected=404)
+    admin.call("PUT", members, [a_id], expected=204)
+    reader.call("GET", url, expected=403)
+    assert sender.call("GET", url) == [comment]
+    print("Verified timed replay, retries, nonmembers, authentication, library access, source and revocation.")
+
+
+if __name__ == "__main__":
+    exercise(*sys.argv[1:])

@@ -1,0 +1,17 @@
+[Unit]
+Description=Jellyfin danmaku test server
+
+[Container]
+Image=docker.io/jellyfin/jellyfin:12.4
+ContainerName=jellyfin-danmaku
+PublishPort=127.0.0.1:18096:8096
+Volume=%h/.local/share/jellyfin-danmaku/config:/config:Z
+Volume=%h/.local/share/jellyfin-danmaku/cache:/cache:Z
+Volume=%h/.local/share/jellyfin-danmaku/media:/media/demo:ro,Z
+
+[Service]
+Restart=on-failure
+TimeoutStartSec=300
+
+[Install]
+WantedBy=default.target

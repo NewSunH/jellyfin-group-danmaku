@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Version>$(PluginVersion)</Version>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="Jellyfin.Controller" Version="$(JellyfinVersion)" ExcludeAssets="runtime" />
+    <EmbeddedResource Include="../../vendor/jellyfin-danmaku/ede.user.js" LogicalName="Danmaku.upstream.js" />
+    <EmbeddedResource Include="Groups/groups.js" LogicalName="Danmaku.groups.js" />
+    <EmbeddedResource Include="Groups/groupConfig.html" LogicalName="Danmaku.groupConfig.html" />
+  </ItemGroup>
+</Project>

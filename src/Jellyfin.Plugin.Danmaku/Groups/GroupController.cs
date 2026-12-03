@@ -1,0 +1,82 @@
+using System.ComponentModel.DataAnnotations;
+using System.Text.Json.Serialization;
+using MediaBrowser.Common.Api;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Library;
+using MediaBrowser.Model.Dto;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+
+namespace Jellyfin.Plugin.Danmaku.Groups;
+
+[ApiController]
+[Authorize]
+[ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+[Route("Danmaku/Group")]
+public sealed class GroupController(GroupStore store, IUserManager users, ILibraryManager library, IMediaSourceManager sources) : ControllerBase
+{
+    [HttpGet("Members")]
+    [Authorize(Policy = Policies.RequiresElevation)]
+    public ActionResult<Guid[]> GetMembers() => store.GetMembers();
+
+    [HttpPut("Members")]
+    [Authorize(Policy = Policies.RequiresElevation)]
+    public IActionResult SetMembers([FromBody] Guid[] userIds)
+    {
+        if (userIds.Any(id => id == Guid.Empty || users.GetUserById(id) is null))
+            return BadRequest("Unknown Jellyfin user.");
+        store.SetMembers(userIds);
+        return NoContent();
+    }
+
+    [HttpGet("Items/{itemId:guid}/Comments")]
+    public IActionResult GetComments(Guid itemId, [FromQuery, Required] string mediaSourceId)
+    {
+        var failure = CheckAccess(itemId, mediaSourceId, out var author, out var source);
+        if (failure is not null) return failure;
+        var comments = store.ReadComments(author, itemId, source!.Id);
+        return comments is null ? Forbid() : Ok(comments.Select(ToResponse));
+    }
+
+    [HttpPost("Items/{itemId:guid}/Comments")]
+    public IActionResult PostComment(Guid itemId, [FromQuery, Required] string mediaSourceId, [FromBody] NewGroupComment request)
+    {
+        var failure = CheckAccess(itemId, mediaSourceId, out var author, out var source);
+        if (failure is not null) return failure;
+        var text = request.Text?.Trim();
+        if (string.IsNullOrEmpty(text) || text.Length > 240 || text.Any(char.IsControl)
+            || request.Id == Guid.Empty || request.PositionMs < 0
+            || (source!.RunTimeTicks is long ticks && request.PositionMs > ticks / TimeSpan.TicksPerMillisecond))
+            return BadRequest("Invalid text, position or comment id.");
+        var comment = store.Add(itemId, source!.Id, new(Guid.NewGuid(), request.Id, author, request.PositionMs, text));
+        return comment is null ? Forbid() : Ok(ToResponse(comment));
+    }
+
+    private IActionResult? CheckAccess(Guid itemId, string mediaSourceId, out Guid author, out MediaSourceInfo? source)
+    {
+        source = null;
+        // Jellyfin's authentication handler sets this claim for a signed-in user.
+        if (!Guid.TryParse(User.FindFirst("Jellyfin-UserId")?.Value, out author) || author == Guid.Empty
+            || !store.Includes(author)) return Forbid();
+        var user = users.GetUserById(author);
+        if (user is null) return Forbid();
+        var video = library.GetItemById<Video>(itemId, user);
+        if (video is null) return NotFound();
+        source = sources.GetStaticMediaSources(video, false, user).FirstOrDefault(s =>
+            string.Equals(s.Id, mediaSourceId, StringComparison.OrdinalIgnoreCase)
+            || (Guid.TryParse(s.Id, out var sourceGuid) && Guid.TryParse(mediaSourceId, out var requestedGuid)
+                && sourceGuid == requestedGuid));
+        // A linked alternate cut can live in a different media library.
+        if (source is not null && Guid.TryParse(source.Id, out var versionId) && versionId != itemId
+            && library.GetItemById<Video>(versionId, user) is null) return NotFound();
+        return source is null ? NotFound() : null;
+    }
+
+    private static GroupCommentResponse ToResponse(GroupComment c) => new(c.Id, c.PositionMs, c.Text);
+}
+
+public sealed record NewGroupComment(Guid Id, long PositionMs, string Text);
+public sealed record GroupCommentResponse(
+    [property: JsonPropertyName("id")] Guid Id,
+    [property: JsonPropertyName("positionMs")] long PositionMs,
+    [property: JsonPropertyName("text")] string Text);

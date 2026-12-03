@@ -1,0 +1,17 @@
+.agents/
+.aws/
+.codex/
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+**/bin/
+**/obj/
+artifacts/
+dist/
+runtime/
+*.user
+*.suo
+__pycache__/
+.DS_Store

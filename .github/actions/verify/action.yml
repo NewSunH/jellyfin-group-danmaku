@@ -1,0 +1,26 @@
+name: Verify the packaged plug-in
+description: Compile against the pinned Jellyfin NuGet API and start the matching server.
+outputs:
+  archive:
+    description: Path to the successfully tested zip file.
+    value: ${{ steps.build.outputs.archive }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-dotnet@v5
+      with:
+        dotnet-version: 10.0.x
+    - name: Publish and package
+      id: build
+      shell: bash
+      run: |
+        set -euo pipefail
+        stage="$(mktemp -d "$RUNNER_TEMP/danmaku.XXXXXXXX")"
+        dotnet publish src/Jellyfin.Plugin.Danmaku/Jellyfin.Plugin.Danmaku.csproj -c Release -o "$stage/publish"
+        archive="$(python3 scripts/package.py zip "$stage/publish" "$stage/package")"
+        echo "archive=$archive" >> "$GITHUB_OUTPUT"
+    - name: Verify plug-in loading and web injection on the official Docker image
+      shell: bash
+      env:
+        PLUGIN_ZIP: ${{ steps.build.outputs.archive }}
+      run: bash scripts/smoke.sh "$PLUGIN_ZIP"
