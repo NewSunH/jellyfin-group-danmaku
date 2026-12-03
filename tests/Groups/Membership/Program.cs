@@ -8,7 +8,11 @@ var other = Guid.NewGuid();
 CheckUpgrade(null, true, true);
 CheckUpgrade([], false, false);
 CheckUpgrade([member], true, false);
-Console.WriteLine("Verified fresh installation and legacy empty and populated membership files.");
+var legacyComment = new { Id = Guid.NewGuid(), RequestId = Guid.NewGuid(), AuthorId = member, PositionMs = 1200L, Text = "Legacy" };
+var restored = JsonSerializer.Deserialize<GroupComment>(JsonSerializer.Serialize(legacyComment));
+if (restored != new GroupComment(legacyComment.Id, legacyComment.RequestId, member, 1200L, "Legacy", "#ffffff", "scroll"))
+    throw new InvalidOperationException("Old stored comments must retain their identity, timing and default format.");
+Console.WriteLine("Verified fresh installation, legacy member lists and old comment files.");
 
 void CheckUpgrade(Guid[]? legacyIds, bool expectMember, bool expectOther)
 {

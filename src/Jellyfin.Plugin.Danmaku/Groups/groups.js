@@ -6,6 +6,9 @@
 
     const modes = ['all', 'internal', 'off'];
     const modeLabels = {all:'全部', internal:'仅站内', off:'关闭'};
+    const palette = [['#ffffff','白色'],['#ffd166','黄色'],['#73c7ff','蓝色'],
+        ['#81dfae','绿色'],['#ffa6c9','粉色'],['#c8afff','紫色']];
+    const placements = [['scroll','滚动'],['top','置顶'],['bottom','置底']];
     const sourceLabels = {
         matched:'已自动匹配', manual:'管理员指定', unmatched:'没有匹配的弹幕源',
         ambiguous:'有多个候选，待管理员指定', unconfigured:'尚未配置外部弹幕源',
@@ -126,9 +129,61 @@
     function groupRequest(ctx,body,signal) {
         return request('Danmaku/Group/Items/'+ctx.item+'/Comments', {params:{mediaSourceId:ctx.source},body,signal});
     }
+    function commentKey(comment) {
+        const mine = comment.isMine && comment.requestId;
+        const id = mine ? comment.requestId : comment.id;
+        return (mine ? 'mine:' : 'id:') + String(id).replace(/-/g,'').toLowerCase();
+    }
+    function matchingDraft(ctx, body) {
+        return ctx.draft.text.trim()===body.text && ctx.draft.color===body.color && ctx.draft.mode===body.mode;
+    }
+    function confirmPost(ctx, comment) {
+        const post = ctx.pending;
+        if (!post || post.key!==commentKey(comment)) return;
+        ctx.pending = undefined;
+        post.operation?.abort();
+        if (!matchingDraft(ctx,post.body)) return;
+        ctx.draft.text = '';
+        ctx.feedback = '已发送到 '+clock(comment.positionMs);
+        if (panel===post.dialog && panel.open) panel.close();
+    }
+    function mergeComments(ctx, snapshot) {
+        // A GET may have taken its snapshot before the POST, or return the saved
+        // row before the POST responds. Both forms of our row share one key.
+        const merged = new Map(snapshot.map(c=>[commentKey(c),c]));
+        for (const [key,local] of ctx.ownPosts) {
+            const saved = merged.get(key);
+            if (saved) {
+                const confirmed = {...saved,localEcho:true};
+                ctx.ownPosts.set(key,confirmed);
+                merged.set(key,confirmed);
+                confirmPost(ctx,confirmed);
+            } else merged.set(key,local);
+        }
+        ctx.comments = [...merged.values()].sort((a,b)=>a.positionMs-b.positionMs);
+    }
+    function rememberPost(ctx, comment) {
+        const key = commentKey(comment);
+        ctx.ownPosts.set(key,comment);
+        ctx.comments = ctx.comments.filter(c=>commentKey(c)!==key);
+        ctx.comments.push(comment);
+        ctx.comments.sort((a,b)=>a.positionMs-b.positionMs);
+    }
+    function revokeGroup(ctx) {
+        ctx.groupRequest?.abort();
+        ctx.pending?.operation?.abort();
+        ctx.pending = undefined;
+        ctx.member = false;
+        ctx.groupError = false;
+        ctx.comments = [];
+        ctx.ownPosts.clear();
+        ctx.feedback = '';
+        clearGroup();
+    }
+    function denied(status) { return status===401 || status===403 || status===404; }
 
     function clearGroup() {
-        for (const row of rows.values()) row.effect.cancel();
+        for (const row of rows.values()) row.effect?.cancel();
         rows.clear();
         groupLayer?.remove();
         groupLayer = geometry = undefined;
@@ -148,6 +203,7 @@
         state?.lifetime.abort();
         state?.groupRequest?.abort();
         state?.sourceRequest?.abort();
+        state?.pending?.operation?.abort();
         state = undefined;
         releaseGraphics();
         removeControls();
@@ -183,15 +239,16 @@
         try {
             const comments = await groupRequest(ctx,null,operation.signal);
             if (!active(ctx) || operation.signal.aborted) return;
-            ctx.comments = comments.sort((a,b)=>a.positionMs-b.positionMs);
+            mergeComments(ctx,comments);
             ctx.member = true;
             ctx.groupError = false;
         } catch (err) {
             if (!active(ctx) || operation.signal.aborted) return;
-            ctx.member = false;
-            ctx.groupError = err.status !== 403 && err.status !== 404;
-            ctx.comments = [];
-            clearGroup();
+            if (denied(err.status)) revokeGroup(ctx);
+            else {
+                ctx.member ??= false;
+                ctx.groupError = true;
+            }
         } finally {
             if (ctx.groupRequest === operation) ctx.groupLoading = false;
         }
@@ -262,6 +319,59 @@
         return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-');
     }
 
+    async function submitPost(ctx, dialog) {
+        if (!active(ctx) || !ctx.member || displayMode(ctx)==='off' || ctx.pending?.operation || !ctx.draft.text.trim()) return;
+        let post = ctx.pending;
+        if (!post || !matchingDraft(ctx,post.body)) {
+            const player = video();
+            if (!player || player.ended || !Number.isFinite(player.currentTime) || player.readyState===0) {
+                ctx.feedback = '正在等待播放器就绪，请稍后发送。';
+                updatePanel();
+                return;
+            }
+            // Sample once in the submit event, before network I/O. Retries reuse this entire body.
+            const body = {positionMs:position(ctx,player), id:requestId(), text:ctx.draft.text.trim(),
+                color:ctx.draft.color, mode:ctx.draft.mode};
+            const echo = {...body,requestId:body.id,isMine:true,localEcho:true};
+            post = ctx.pending = {body,key:commentKey(echo)};
+            rememberPost(ctx,echo);
+        }
+        post.dialog = dialog;
+        const operation = post.operation = new AbortController();
+        const timeout = setTimeout(()=>operation.abort(),15000);
+        ctx.feedback = '正在发送…';
+        refresh();
+        updatePanel();
+        try {
+            const saved = await groupRequest(ctx,post.body,operation.signal);
+            if (!active(ctx) || ctx.pending!==post) return;
+            const confirmed={...saved,requestId:post.body.id,isMine:true,localEcho:true};
+            rememberPost(ctx,confirmed);
+            confirmPost(ctx,confirmed);
+        } catch (error) {
+            if (!active(ctx) || ctx.pending!==post) return;
+            if (denied(error.status)) revokeGroup(ctx);
+            else if (error.status>=400 && error.status<500 && error.status!==408 && error.status!==429) {
+                ctx.ownPosts.delete(post.key);
+                ctx.comments = ctx.comments.filter(c=>commentKey(c)!==post.key);
+                ctx.pending = undefined;
+                ctx.feedback = '未能发送，请检查内容后重试。';
+            } else {
+                ctx.feedback = '发送结果尚未确认，可按原时间重试。';
+                if (displayMode(ctx)!=='off') {
+                    // The current GET may already hold a pre-send snapshot. Start
+                    // a fresh read even while paused, with no future progress event.
+                    ctx.groupRequest?.abort();
+                    loadGroup(ctx);
+                }
+            }
+        } finally {
+            clearTimeout(timeout);
+            post.operation = undefined;
+            if (active(ctx)) { refresh(); updatePanel(); }
+        }
+    }
+
     function installStyle() {
         if (document.getElementById('danmakuPlayerStyle')) return;
         const style = document.createElement('style');
@@ -293,6 +403,15 @@
 #danmakuPanel .dmk-inputrow input::placeholder{color:#98a8b8}
 #danmakuPanel .dmk-send{border:0;border-radius:.46rem;background:#a9e5f7;color:#092734;padding:.4rem .8rem;font-weight:650}
 #danmakuPanel .dmk-send:disabled{opacity:.45;cursor:default}
+#danmakuPanel .dmk-formats{display:flex;align-items:center;justify-content:space-between;gap:.25rem .5rem;flex-wrap:wrap;margin-top:.5rem}
+#danmakuPanel .dmk-formats fieldset{display:flex;align-items:center;margin:0;padding:0;border:0;min-width:0}
+#danmakuPanel .dmk-formats label{display:inline-flex;position:relative;align-items:center;justify-content:center;min-width:1.55rem;min-height:1.8rem;cursor:pointer}
+#danmakuPanel .dmk-formats input{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:inherit}
+#danmakuPanel .dmk-formats input:focus-visible+span{outline:2px solid #79dcfa;outline-offset:2px}
+#danmakuPanel .dmk-swatch{display:grid;place-items:center;border-radius:50%;width:1.05rem;height:1.05rem;background:var(--ink);color:#10202d;font: bold .8rem/1 system-ui}
+#danmakuPanel .dmk-formats input:checked+.dmk-swatch::after{content:'✓'}
+#danmakuPanel .dmk-placement{padding:.16rem .4rem;border-radius:.3rem;color:#b8c4d4;font-size:.8rem}
+#danmakuPanel .dmk-formats input:checked+.dmk-placement{background:#33465a;color:#d4f3ff}
 #danmakuPanel .dmk-feedback:not(:empty),#danmakuPanel .dmk-source:not(:empty){margin:.55rem 0 0;color:#b4c1d0;font-size:.8rem;overflow-wrap:anywhere}
 #danmakuPanel .dmk-feedback:empty,#danmakuPanel .dmk-source:empty{display:none}
 #danmakuPanel details{border-top:1px solid #ffffff1a;margin-top:.9rem;padding-top:.7rem}
@@ -340,6 +459,12 @@
     <form class="dmk-composer" hidden>
         <label class="dmk-compose-label" for="dmk-message"><span>发送站内弹幕</span><time></time></label>
         <div class="dmk-inputrow"><input id="dmk-message" type="text" autocomplete="off" maxlength="240" placeholder="在这一刻说点什么…" aria-label="群内弹幕内容"><button class="dmk-send" type="submit" disabled>发送</button></div>
+        <div class="dmk-formats">
+            <fieldset aria-label="文字颜色">${palette.map(([value,label])=>
+                `<label title="${label}"><input type="radio" name="dmk-color" value="${value}" aria-label="${label}"><span class="dmk-swatch" style="--ink:${value}" aria-hidden="true"></span></label>`).join('')}</fieldset>
+            <fieldset aria-label="弹幕位置">${placements.map(([value,label])=>
+                `<label><input type="radio" name="dmk-placement" value="${value}"><span class="dmk-placement">${label}</span></label>`).join('')}</fieldset>
+        </div>
     </form>
     <p class="dmk-feedback" role="status" aria-live="polite"></p>
     <p class="dmk-source"></p>
@@ -359,51 +484,21 @@
         }
 
         const form=dialog.querySelector('form');
-        const input=form.querySelector('input');
-        const send=form.querySelector('button');
-        const status=dialog.querySelector('.dmk-feedback');
-        const time=form.querySelector('time');
-        let timestamp;
-        let pending;
-        function chooseTime() {
-            if (video() && !input.value && !pending) {
-                timestamp=position(ctx,video()); time.textContent=clock(timestamp);
-            }
-        }
-        chooseTime();
-        input.addEventListener('focus',chooseTime);
-        input.addEventListener('input',()=>{
-            pending=undefined;
-            send.disabled=!input.value.trim();
-            status.textContent='';
-            if (!input.value) chooseTime();
-        });
+        const input=form.querySelector('#dmk-message');
         input.addEventListener('keydown',event=>{
             if (event.key==='Enter' && event.isComposing) event.preventDefault();
         });
-        form.addEventListener('submit',async event=>{
+        form.addEventListener('input',()=>{
+            ctx.draft.text=input.value;
+            ctx.draft.color=form.elements['dmk-color'].value;
+            ctx.draft.mode=form.elements['dmk-placement'].value;
+            ctx.feedback='';
+            updateComposer(ctx,form);
+            dialog.querySelector('.dmk-feedback').textContent='';
+        });
+        form.addEventListener('submit',event=>{
             event.preventDefault();
-            if (!active(ctx) || !ctx.member || displayMode(ctx)==='off' || send.disabled || !input.value.trim()) return;
-            pending ??= {id:requestId(), positionMs:timestamp ?? position(ctx,video()), text:input.value.trim()};
-            send.disabled=true;
-            input.readOnly=true;
-            try {
-                const posted=await groupRequest(ctx,pending,ctx.lifetime.signal);
-                if (!active(ctx)) return;
-                if (ctx.member && !ctx.comments.some(c=>c.id===posted.id)) {
-                    ctx.comments.push(posted); ctx.comments.sort((a,b)=>a.positionMs-b.positionMs);
-                }
-                status.textContent='已发送到 '+clock(posted.positionMs);
-                input.value=''; pending=undefined; chooseTime(); refresh();
-            } catch (err) {
-                if (!active(ctx)) return;
-                if (err.status===403) {
-                    ctx.member=false; ctx.comments=[]; ctx.groupError=false;
-                    updatePanel(); refresh();
-                } else {
-                    status.textContent='发送失败，可以重试。';
-                }
-            } finally {input.readOnly=false; send.disabled=!input.value.trim();}
+            submitPost(ctx,dialog);
         });
         setupAppearance(dialog,ctx);
         dialog.querySelector('.dmk-close').addEventListener('click',()=>dialog.close());
@@ -414,8 +509,9 @@
         });
         for (const type of ['keydown','keyup','keypress']) dialog.addEventListener(type,e=>e.stopPropagation());
         dialog.addEventListener('close',()=>{
-            if (panel===dialog) panel=undefined;
             dialog.remove();
+            if (panel!==dialog) return;
+            panel=undefined;
             controls?.setAttribute('aria-expanded','false');
             if (controls?.isConnected && state===ctx) controls.focus({preventScroll:true});
         },{once:true});
@@ -436,6 +532,26 @@
         panel.style.left=left+'px'; panel.style.bottom=(bottomInset+bottom)+'px';
         panel.style.maxHeight=Math.max(100,height-bottom-12)+'px';
     }
+    function updateSendTime(ctx,form) {
+        const player=video();
+        const retry=ctx.pending && matchingDraft(ctx,ctx.pending.body);
+        const ms=retry ? ctx.pending.body.positionMs : (player ? position(ctx,player) : NaN);
+        const time=form.querySelector('time');
+        const label=Number.isFinite(ms) ? clock(ms) : '';
+        if (time.textContent!==label) time.textContent=label;
+    }
+    function updateComposer(ctx,form) {
+        const input=form.querySelector('#dmk-message'), send=form.querySelector('.dmk-send');
+        const busy=Boolean(ctx.pending?.operation);
+        if (input.value!==ctx.draft.text) input.value=ctx.draft.text;
+        input.readOnly=busy;
+        form.elements['dmk-color'].value=ctx.draft.color;
+        form.elements['dmk-placement'].value=ctx.draft.mode;
+        for (const field of form.querySelectorAll('fieldset')) field.disabled=busy;
+        send.disabled=busy || !ctx.draft.text.trim();
+        send.textContent=busy ? '发送中' : ctx.pending && matchingDraft(ctx,ctx.pending.body) ? '重试' : '发送';
+        updateSendTime(ctx,form);
+    }
     function updatePanel() {
         if (!panel || !state) return;
         const ctx=state, mode=displayMode(ctx);
@@ -443,12 +559,14 @@
             option.hidden=option.dataset.mode==='all' && ctx.policy!=='all';
             option.setAttribute('aria-pressed',String(option.dataset.mode===mode));
         }
-        panel.querySelector('form').hidden=!ctx.member || mode==='off';
+        const form=panel.querySelector('form');
+        form.hidden=!ctx.member || mode==='off';
+        if (!form.hidden) updateComposer(ctx,form);
         panel.querySelector('details').hidden=mode==='off';
         panel.querySelectorAll('[data-external]').forEach(el=>{el.hidden=mode!=='all';});
         const status=panel.querySelector('.dmk-feedback');
         if (mode!=='off' && ctx.member===false) status.textContent=ctx.groupError?'暂时无法读取站内弹幕。':'此账号没有站内弹幕的收发权限。';
-        else if (mode==='off' || status.textContent.startsWith('此账号') || status.textContent.startsWith('暂时无法')) status.textContent='';
+        else status.textContent=mode==='off' ? '' : ctx.feedback;
         const source=panel.querySelector('.dmk-source');
         const info=ctx.sourceState==='loading'?'正在匹配…':sourceLabels[ctx.sourceState] || '';
         const title=['matched','manual'].includes(ctx.sourceState) ? ctx.sourceTitle : '';
@@ -586,6 +704,68 @@
             externalVideo=player;
         }
         if (ctx.member && ctx.comments.length) renderGroup(ctx,player,parent,rect);
+        else if (groupLayer) clearGroup();
+    }
+
+    const fixedDurationMs = 4000;
+    const groupInset = 8;
+
+    function createGroupRow(comment, mode, prefs, width, duration, elapsed) {
+        const node = document.createElement('span');
+        node.className = 'dmk-group-comment';
+        node.dataset.mode = mode;
+        node.dataset.mine = String(comment.isMine === true);
+        node.textContent = comment.text;
+        node.style.cssText = 'position:absolute;box-sizing:border-box;width:max-content;padding:1px .28em;' +
+            'border:1px solid;border-radius:2px;line-height:1.35;font-weight:700;text-shadow:0 1px 2px #000;';
+        node.style.borderColor = comment.isMine ? '#ff9f45' : '#58a7ff';
+        node.style.color = /^#[\da-f]{6}$/i.test(comment.color) ? comment.color : '#ffffff';
+        node.style.fontSize = prefs.fontSize+'px';
+        node.style.fontFamily = prefs.fontFamily;
+        groupLayer.append(node);
+        if (mode !== 'scroll') {
+            Object.assign(node.style, {left:'50%', transform:'translateX(-50%)', textAlign:'center',
+                maxWidth:'calc(100% - '+2*groupInset+'px)', whiteSpace:'pre-wrap', overflowWrap:'anywhere'});
+            // Fixed comments can wrap on narrow screens. Measure once, when inserting the box.
+            return {node, mode, height:node.offsetHeight};
+        }
+        node.style.left = '0';
+        node.style.whiteSpace = 'pre';
+        // A locally sent comment starts inside the picture, including when the viewer is paused.
+        const start = comment.localEcho ? Math.max(0,width - node.offsetWidth - groupInset) : width;
+        const effect = node.animate([{transform:'translateX('+start+'px)'}, {transform:'translateX(-100%)'}],
+            {duration, easing:'linear', fill:'both'});
+        effect.currentTime = elapsed;
+        return {node, mode, effect, height:0};
+    }
+
+    function placeGroupRows(height, prefs) {
+        const pitch = Math.ceil(prefs.fontSize*1.35 + 7);
+        const count = Math.max(1,Math.floor((height-2*groupInset)/pitch));
+        const scrollLanes = Math.min(6,count,Math.max(1,Math.floor(height*prefs.heightRatio/pitch)));
+        const load = Array(count).fill(0);
+        // Reserve pinned boxes first. Keep moving boxes on their previous lane when possible.
+        const current = [...rows.values()];
+        for (const row of [...current.filter(r=>!r.effect), ...current.filter(r=>r.effect)]) {
+            const bottom = row.mode === 'bottom';
+            const limit = row.effect ? scrollLanes : count;
+            const span = Math.min(limit,Math.max(1,Math.ceil((row.height+2)/pitch)));
+            const last = limit - span;
+            let lane = 0, best = Infinity;
+            for (let i=0; i<=last; i++) {
+                const candidate = bottom ? last-i : i;
+                let cost = 0;
+                for (let s=candidate; s<candidate+span; s++) cost += load[s];
+                if (cost < best || (row.effect && cost===best && row.lane===candidate)) {
+                    best = cost;
+                    lane = candidate;
+                }
+            }
+            for (let s=lane; s<lane+span; s++) load[s]++;
+            row.lane = lane;
+            if (bottom) row.node.style.bottom = (groupInset+(count-lane-span)*pitch)+'px';
+            else row.node.style.top = (groupInset+lane*pitch)+'px';
+        }
     }
 
     function renderGroup(ctx,player,parent,rect) {
@@ -596,44 +776,53 @@
         }
         if (groupLayer.parentElement!==parent) parent.append(groupLayer);
         const p=ctx.prefs;
-        const height=Math.max(1,rect.height*p.heightRatio);
-        const laneCount=Math.max(1,Math.min(6,Math.floor(height/(p.fontSize*1.55))));
-        const key=[rect.left,rect.top,rect.width,height,p.fontSize,p.speed,p.opacity].join(',');
+        const header=document.querySelector('.osdHeader:not(.osdHeader-hidden) .headerTop')?.getBoundingClientRect();
+        const toolbar=controls?.closest('.videoOsdBottom-maincontrols:not(.videoOsdBottom-hidden)')?.querySelector('.osdControls')?.getBoundingClientRect();
+        const top=header?.height ? Math.max(rect.top,Math.min(header.bottom,rect.top+rect.height*.3)) : rect.top;
+        const bottom=toolbar?.height ? Math.min(rect.bottom,Math.max(toolbar.top,rect.bottom-rect.height*.3)) : rect.bottom;
+        const height=bottom-top;
+        let layoutChanged=groupLayer.style.height!==height+'px';
+        const key=[rect.width,p.fontSize,p.fontFamily,p.speed,p.heightRatio].join(',');
         if (geometry!==key) {
-            for (const row of rows.values()) {row.effect.cancel();row.node.remove();}
+            for (const row of rows.values()) {row.effect?.cancel();row.node.remove();}
             rows.clear();geometry=key;
-            Object.assign(groupLayer.style,{left:rect.left+'px',top:rect.top+'px',width:rect.width+'px',
-                height:height+'px',opacity:p.opacity});
         }
-        const now=position(ctx,player), duration=Math.max(1800,Math.ceil(rect.width*1000/p.speed));
+        Object.assign(groupLayer.style,{left:rect.left+'px',top:top+'px',width:rect.width+'px',
+            height:height+'px',opacity:p.opacity});
+        const now=position(ctx,player), scrollDuration=Math.max(1800,Math.ceil(rect.width*1000/p.speed));
+        const earliest=now-Math.max(scrollDuration,fixedDurationMs);
         const comments=ctx.comments;
         let lo=0,hi=comments.length;
         while (lo<hi) {
             const mid=(lo+hi)>>>1;
-            if (comments[mid].positionMs<now-duration) lo=mid+1;else hi=mid;
+            if (comments[mid].positionMs<earliest) lo=mid+1;else hi=mid;
         }
         const visible=new Set();
         for (let n=lo;n<comments.length && comments[n].positionMs<=now;++n) {
             const c=comments[n];
-            visible.add(c.id);
-            let row=rows.get(c.id);
-            if (!row) {
-                const node=document.createElement('span');
-                node.textContent=c.text;
-                node.style.cssText='position:absolute;left:0;color:white;line-height:1.45;font-weight:600;text-shadow:1px 1px 3px #000,-1px -1px 2px #000;white-space:pre';
-                node.style.fontSize=p.fontSize+'px';node.style.fontFamily=p.fontFamily;
-                node.style.top=((n%laneCount)*p.fontSize*1.55)+'px';
-                groupLayer.append(node);
-                const effect=node.animate([{transform:'translateX('+rect.width+'px)'},{transform:'translateX(-100%)'}],{duration,fill:'both'});
-                row={node,effect};rows.set(c.id,row);
-            }
+            const mode = c.mode==='top' || c.mode==='bottom' ? c.mode : 'scroll';
+            const duration = mode==='scroll' ? scrollDuration : fixedDurationMs;
             const elapsed=now-c.positionMs;
+            if (elapsed>=duration) continue;
+            const key = commentKey(c);
+            visible.add(key);
+            let row=rows.get(key);
+            if (!row) {
+                row=createGroupRow(c,mode,p,rect.width,duration,elapsed);
+                rows.set(key,row);
+                layoutChanged=true;
+            }
+            if (!row.effect) continue;
             if (Math.abs(Number(row.effect.currentTime)-elapsed)>140 || player.paused) row.effect.currentTime=elapsed;
             if (row.effect.playbackRate!==player.playbackRate) row.effect.playbackRate=player.playbackRate;
             if (player.paused && row.effect.playState!=='paused') row.effect.pause();
             if (!player.paused && row.effect.playState!=='running') row.effect.play();
         }
-        for (const [id,row] of rows) if (!visible.has(id)) { row.effect.cancel();row.node.remove();rows.delete(id); }
+        for (const [id,row] of rows) if (!visible.has(id)) {
+            row.effect?.cancel();row.node.remove();rows.delete(id);
+            layoutChanged=true;
+        }
+        if (layoutChanged) placeGroupRows(height,p);
     }
 
     function observe(report,stopped) {
@@ -643,11 +832,19 @@
             return;
         }
         if (!/^[\da-f-]{32,36}$/i.test(item || '') || typeof source!=='string' || !source) return;
-        const player=video(),hasPosition=player && Number.isFinite(report.PositionTicks);
-        const offset=hasPosition ? Math.round(report.PositionTicks/10000-player.currentTime*1000) : 0;
+        const player=video(),hasPosition=player && Number.isFinite(player.currentTime) && Number.isFinite(report.PositionTicks);
+        // Jellyfin sets an offset only for progressive transcodes that reset timestamps.
+        // hls.js attaches a MediaSource blob URL while native HLS uses the playlist URL.
+        const src=player?.currentSrc || '';
+        const absoluteTime=report.PlayMethod==='DirectPlay' || report.PlayMethod==='DirectStream'
+            || src.startsWith('blob:') || /\.m3u8(?:[?#]|$)|[?&]copytimestamps=true(?:[&#]|$)/i.test(src);
+        const offset=!absoluteTime && hasPosition ? Math.round(report.PositionTicks/10000-player.currentTime*1000) : 0;
         if (state?.item===item && state.source===source && (!report.PlaySessionId || !state.session || state.session===report.PlaySessionId)) {
             state.session ||= report.PlaySessionId;
-            if (hasPosition && Math.abs(offset-state.offset)>350) {state.offset=offset;externalVideo=undefined;}
+            if ((absoluteTime && state.offset!==0) || (hasPosition && Math.abs(offset-state.offset)>350)) {
+                state.offset=offset;
+                externalVideo=undefined;
+            }
             if (Date.now()-state.lastPolicyAt>30000) readPolicy(state);
             if (displayMode(state)!=='off' && !state.groupLoading && Date.now()-state.lastGroupAt>15000) loadGroup(state);
             refresh();
@@ -655,7 +852,8 @@
         }
         endPlayback();
         const ctx=state={item,source,session:report.PlaySessionId,offset,prefs:readPreferences(item),
-            lifetime:new AbortController(),comments:[],external:[],policy:undefined,policyPending:false,member:undefined};
+            lifetime:new AbortController(),comments:[],ownPosts:new Map(),external:[],policy:undefined,policyPending:false,member:undefined,
+            draft:{text:'',color:'#ffffff',mode:'scroll'},feedback:''};
         readPolicy(ctx);
     }
     // The player's normal authenticated reports carry the actual media version and
@@ -691,7 +889,11 @@
         return originalSend.apply(this, arguments);
     };
     for (const name of ['timeupdate','playing','pause','seeked','ratechange','resize']) {
-        document.addEventListener(name,e=>{if (e.target instanceof HTMLVideoElement) refresh();},true);
+        document.addEventListener(name,e=>{
+            if (!(e.target instanceof HTMLVideoElement)) return;
+            refresh();
+            if (panel?.open && state) updateSendTime(state,panel.querySelector('form'));
+        },true);
     }
     document.addEventListener('ended',e=>{if (e.target===video()) endPlayback();},true);
     document.addEventListener('fullscreenchange',()=>{releaseGraphics();refresh();placePanel();});

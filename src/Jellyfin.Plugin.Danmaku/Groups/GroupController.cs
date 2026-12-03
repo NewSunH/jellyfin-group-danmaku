@@ -52,7 +52,7 @@ public sealed class GroupController(GroupStore store, IUserManager users, ILibra
         var failure = CheckAccess(itemId, mediaSourceId, out var author, out var source);
         if (failure is not null) return failure;
         var comments = store.ReadComments(author, itemId, source!.Id);
-        return comments is null ? Forbid() : Ok(comments.Select(ToResponse));
+        return comments is null ? Forbid() : Ok(comments.Select(comment => ToResponse(comment, author)));
     }
 
     [HttpPost("Items/{itemId:guid}/Comments")]
@@ -65,8 +65,9 @@ public sealed class GroupController(GroupStore store, IUserManager users, ILibra
             || request.Id == Guid.Empty || request.PositionMs < 0
             || (source!.RunTimeTicks is long ticks && request.PositionMs > ticks / TimeSpan.TicksPerMillisecond))
             return BadRequest("Invalid text, position or comment id.");
-        var comment = store.Add(itemId, source!.Id, new(Guid.NewGuid(), request.Id, author, request.PositionMs, text));
-        return comment is null ? Forbid() : Ok(ToResponse(comment));
+        var comment = store.Add(itemId, source!.Id, new(Guid.NewGuid(), request.Id, author, request.PositionMs, text,
+            request.Color.ToLowerInvariant(), request.Mode));
+        return comment is null ? Forbid() : Ok(ToResponse(comment, author));
     }
 
     private IActionResult? CheckAccess(Guid itemId, string mediaSourceId, out Guid author, out MediaSourceInfo? source)
@@ -89,11 +90,22 @@ public sealed class GroupController(GroupStore store, IUserManager users, ILibra
         return source is null ? NotFound() : null;
     }
 
-    private static GroupCommentResponse ToResponse(GroupComment c) => new(c.Id, c.PositionMs, c.Text);
+    private static GroupCommentResponse ToResponse(GroupComment comment, Guid viewer)
+    {
+        var isMine = comment.AuthorId == viewer;
+        return new(comment.Id, comment.PositionMs, comment.Text, comment.Color, comment.Mode, isMine,
+            isMine ? comment.RequestId : null);
+    }
 }
 
-public sealed record NewGroupComment(Guid Id, long PositionMs, string Text);
+public sealed record NewGroupComment(Guid Id, long PositionMs, string Text,
+    [Required, RegularExpression(@"\A#[0-9A-Fa-f]{6}\z")] string Color = GroupComment.DefaultColor,
+    [Required, AllowedValues("scroll", "top", "bottom")] string Mode = GroupComment.DefaultMode);
 public sealed record GroupCommentResponse(
     [property: JsonPropertyName("id")] Guid Id,
     [property: JsonPropertyName("positionMs")] long PositionMs,
-    [property: JsonPropertyName("text")] string Text);
+    [property: JsonPropertyName("text")] string Text,
+    [property: JsonPropertyName("color")] string Color,
+    [property: JsonPropertyName("mode")] string Mode,
+    [property: JsonPropertyName("isMine")] bool IsMine,
+    [property: JsonPropertyName("requestId"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? RequestId);

@@ -9,7 +9,12 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace Jellyfin.Plugin.Danmaku.Groups;
 
-public sealed record GroupComment(Guid Id, Guid RequestId, Guid AuthorId, long PositionMs, string Text);
+public sealed record GroupComment(Guid Id, Guid RequestId, Guid AuthorId, long PositionMs, string Text,
+    string Color = GroupComment.DefaultColor, string Mode = GroupComment.DefaultMode)
+{
+    public const string DefaultColor = "#ffffff";
+    public const string DefaultMode = "scroll";
+}
 
 public sealed record GroupMembershipPolicy(
     [property: JsonPropertyName("mode")] string Mode,

@@ -1,0 +1,168 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Danmaku player regression</title>
+<style>.videoPlayerContainer video { width: 80vw; height: 65vh; }</style>
+<div class="videoPlayerContainer"><video class="htmlvideoplayer"></video></div>
+<div class="videoOsdBottom"><button class="btnPause">Pause</button></div>
+<script>
+'use strict';
+const nativeFetch = window.fetch.bind(window);
+const item = 'a'.repeat(32), source = 'b'.repeat(32);
+const video = document.querySelector('video');
+let mediaTime = 2;
+const streamOffset = 10;
+Object.defineProperties(video, {
+    currentTime: {get: () => mediaTime}, paused: {get: () => true}, duration: {get: () => 300},
+    readyState: {get: () => HTMLMediaElement.HAVE_ENOUGH_DATA}
+});
+let clock = Date.now();
+Date.now = () => clock;
+window.ApiClient = {accessToken: () => 'test', getCurrentUserId: () => 'member', getUrl: path => location.origin + '/' + path};
+window.JellyfinDanmakuRenderer = {clear() {}, draw() {}};
+const posts = [], peer = {id:'peer', text:'Legacy peer', positionMs:22000, isMine:false};
+let serverRows = [peer], nextRead;
+function deferred() {
+    let resolve, reject;
+    const promise = new Promise((ok, fail) => { resolve = ok; reject = fail; });
+    return {promise,resolve,reject};
+}
+window.fetch = (input, options = {}) => {
+    const path = new URL(input,location.href).pathname;
+    if (path.endsWith('/Settings')) return Promise.resolve(Response.json({mode:'internal'}));
+    if (path.endsWith('/Comments')) {
+        if (options.method === 'POST') {
+            const call = deferred();
+            posts.push({...call, body:JSON.parse(options.body)});
+            return call.promise;
+        }
+        if (nextRead) {const read = nextRead; nextRead = undefined;return read.promise;}
+        return Promise.resolve(Response.json(serverRows));
+    }
+    return Promise.resolve(Response.json({}));
+};
+function report(progress = false, playMethod = 'Transcode', offset = streamOffset) {
+    if (progress) clock += 16000;
+    return fetch('/Sessions/Playing' + (progress ? '/Progress' : ''), {method:'POST',
+        body:JSON.stringify({ItemId:item,MediaSourceId:source,PlaySessionId:'local-session',PlayMethod:playMethod,
+            PositionTicks:Math.round((mediaTime + offset) * 10000000)})});
+}
+const wait = ms => new Promise(r => setTimeout(r,ms));
+const check = (condition,message) => {if (!condition) throw Error(message);};
+async function until(test,message) {
+    for(let i=0;i<100;i++) {if(test()) return;await wait(15);}
+    throw Error(message);
+}
+function openComposer() {
+    if (!document.querySelector('#danmakuPanel[open]')) document.querySelector('#danmakuControl').click();
+    return document.querySelector('.dmk-composer');
+}
+function writeDraft(form,text) {
+    const input=form.querySelector('#dmk-message');
+    input.focus();input.value=text;
+    input.dispatchEvent(new Event('input',{bubbles:true}));
+}
+function tick(time) {mediaTime=time;video.dispatchEvent(new Event('timeupdate'));}
+const entries = text => [...document.querySelectorAll('.dmk-group-comment')].filter(n=>n.textContent===text);
+function canonical(call,id) {
+    return {...call.body,id,isMine:true,requestId:call.body.id};
+}
+function inVideo(node) {
+    const box = node.getBoundingClientRect(), screen = video.getBoundingClientRect();
+    return box.width > 0 && box.left < screen.right && box.right > screen.left &&
+        box.top < screen.bottom && box.bottom > screen.top;
+}
+</script>
+<script src="/groups.js"></script>
+<script>
+(async () => {
+    await report();
+    await until(()=>document.querySelector('#danmakuControl'),'playback control missing');
+    const form=openComposer();
+    await until(()=>!form.hidden,'member composer missing');
+    writeDraft(form,'Pinned to the top');
+    form.querySelector('[name="dmk-color"][value="#ffd166"]').click();
+    form.querySelector('[name="dmk-placement"][value="top"]').click();
+    // A read initiated before the send may arrive afterwards with an old snapshot.
+    const stale=nextRead=deferred();
+    await report(true);
+    tick(12.375);
+    form.requestSubmit();
+    await until(()=>posts.length===1,'send did not reach the API');
+    const first=posts[0], text=first.body.text;
+    check(first.body.positionMs===22375,'draft time used instead of the click time + stream offset');
+    check(first.body.color==='#ffd166' && first.body.mode==='top','format was lost in transit');
+    await until(()=>entries(text).length===1,'local echo did not appear before acknowledgment');
+    const echo=entries(text)[0];
+    check(inVideo(echo),'paused optimistic echo is outside the picture');
+    const own=getComputedStyle(echo), other=getComputedStyle(entries(peer.text)[0]);
+    check(own.borderTopWidth==='1px' && own.borderTopStyle==='solid','own outer border missing');
+    check(+own.fontWeight>=600 && +other.fontWeight>=600 && other.borderTopStyle==='solid','group styling missing');
+    check(own.color==='rgb(255, 209, 102)' && echo.dataset.mode==='top','palette or pinned mode lost');
+    check(own.borderTopColor==='rgb(255, 159, 69)' && other.borderTopColor==='rgb(88, 167, 255)','own/peer frame colors');
+    const firstRow=canonical(first,'canonical-first');
+    first.resolve(Response.json(firstRow));
+    await wait(30);
+    stale.resolve(Response.json([peer]));
+    await wait(30);
+    serverRows=[peer,firstRow];
+    await report(true);
+    await wait(30);
+    check(entries(text).length===1 && entries(text)[0]===echo,'ack or stale read removed/replayed the first echo');
+
+    const secondForm=openComposer();
+    writeDraft(secondForm,'Pinned to the bottom');
+    secondForm.querySelector('[name="dmk-placement"][value="bottom"]').click();
+    secondForm.requestSubmit();
+    await until(()=>posts.length===2 && entries('Pinned to the bottom').length===1,'second local echo missing');
+    const second=posts[1], secondRow=canonical(second,'canonical-second'), secondEcho=entries(second.body.text)[0];
+    check(inVideo(secondEcho) && secondEcho.getBoundingClientRect().top>echo.getBoundingClientRect().top,'top/bottom placement');
+    secondForm.requestSubmit();
+    check(posts.length===2,'double submit issued a second POST');
+    serverRows=[...serverRows,secondRow];
+    await report(true); // The GET observes the accepted row before its POST response.
+    await wait(30);
+    second.resolve(Response.json(secondRow));
+    await wait(30);
+    check(entries(second.body.text).length===1 && entries(second.body.text)[0]===secondEcho,'poll-before-POST duplicated an echo');
+
+    const thirdForm=openComposer();
+    writeDraft(thirdForm,'Retry while paused');
+    thirdForm.querySelector('[name="dmk-placement"][value="scroll"]').click();
+    thirdForm.requestSubmit();
+    await until(()=>posts.length===3 && entries('Retry while paused').length===1,'scroll echo missing');
+    check(inVideo(entries('Retry while paused')[0]),'scroll echo invisible at the paused send frame');
+    posts[2].reject(new TypeError('test connection lost'));
+    await until(()=>!thirdForm.querySelector('.dmk-send').disabled,'retry unavailable');
+    tick(12.875);
+    thirdForm.requestSubmit();
+    await until(()=>posts.length===4,'retry not sent');
+    check(JSON.stringify(posts[2].body)===JSON.stringify(posts[3].body),'retry changed request ID, format, or timestamp');
+    const thirdRow=canonical(posts[3],'canonical-third');
+    posts[3].resolve(Response.json(thirdRow));
+    serverRows=[...serverRows,thirdRow];
+    await report(true);
+    await wait(30);
+    check(entries(thirdRow.text).length===1,'retry duplicated the accepted comment');
+    tick(45);
+    await report(true);
+    await wait(30);
+    check(!entries(text).length && !entries(thirdRow.text).length,'late refresh resurrected expired comments');
+    tick(12.5);video.dispatchEvent(new Event('seeked'));
+    await until(()=>entries(text).length===1,'intentional seek did not replay the saved timestamp');
+
+    // Direct playback uses the native video timeline even if the latest progress report is stale.
+    await report(true,'DirectPlay',-2);
+    const finalForm=openComposer();
+    writeDraft(finalForm,'Saved despite lost acknowledgment');
+    tick(37.625);
+    finalForm.requestSubmit();
+    await until(()=>posts.length===5,'direct play submission missing');
+    const last=posts[4], lastRow=canonical(last,'canonical-last'), lastEcho=entries(last.body.text)[0];
+    check(last.body.positionMs===37625,'stale direct-play progress report changed submission time');
+    serverRows=[...serverRows,lastRow];
+    last.reject(new TypeError('acknowledgment lost after server saved the comment'));
+    await until(()=>!document.querySelector('#danmakuPanel[open]'),'successful read did not confirm the lost acknowledgment');
+    check(entries(last.body.text).length===1 && entries(last.body.text)[0]===lastEcho,'lost acknowledgment replayed the echo');
+    return {passed:true};
+})().catch(error=>({error:error.message})).then(result=>nativeFetch('/result',{method:'POST',body:JSON.stringify(result)}));
+</script>

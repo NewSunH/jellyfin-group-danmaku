@@ -81,6 +81,10 @@ def find_movie(admin):
     raise RuntimeError("The generated movie was not indexed with its media source")
 
 
+def peer_view(comment):
+    return {key: value for key, value in comment.items() if key != "requestId"} | {"isMine": False}
+
+
 def exercise(port, expected_name):
     if not expected_name.startswith("danmaku-ci-"):
         raise ValueError("Expected an ephemeral CI container name")
@@ -124,8 +128,25 @@ def exercise(port, expected_name):
     payload = {"id": str(uuid.uuid4()), "positionMs": 1000, "text": "A timed group comment"}
     comment = sender.call("POST", url, payload)
     assert comment["positionMs"] == 1000 and comment["text"] == payload["text"]
+    assert comment["color"] == "#ffffff" and comment["mode"] == "scroll"
+    assert comment["isMine"] is True and uuid.UUID(comment["requestId"]) == uuid.UUID(payload["id"])
+    assert "authorId" not in comment
     assert sender.call("POST", url, payload) == comment, "A retry must be idempotent"
-    assert reader.call("GET", url) == [comment], "Accounts created later must inherit the denylist"
+    assert reader.call("GET", url) == [peer_view(comment)], "A peer sees the comment without author identifiers"
+    top_payload = dict(payload, id=str(uuid.uuid4()), mode="top", color="#F0a81C")
+    top = sender.call("POST", url, top_payload)
+    assert top["color"] == "#f0a81c" and top["mode"] == "top"
+    assert sender.call("POST", url, dict(top_payload, color="#ffffff", positionMs=2000)) == top
+    # A different author can use the same request id without aliasing either public comment.
+    bottom = reader.call("POST", url, dict(top_payload, mode="bottom", color="#80ddff"))
+    assert bottom["mode"] == "bottom" and bottom["color"] == "#80ddff" and bottom["isMine"]
+    assert uuid.UUID(bottom["requestId"]) == uuid.UUID(top_payload["id"]) and bottom["id"] != top["id"]
+    for invalid in ({"color": "#fff"}, {"color": "#fffzzz"}, {"color": "#ffffff\n"}, {"mode": "left"}):
+        sender.call("POST", url, dict(payload, id=str(uuid.uuid4()), **invalid), expected=400)
+    sender_rows = [comment, top, peer_view(bottom)]
+    reader_rows = [peer_view(comment), peer_view(top), bottom]
+    assert sender.call("GET", url) == sender_rows
+    assert reader.call("GET", url) == reader_rows
     outsider.call("GET", url, expected=403)
     outsider.call("POST", url, payload, expected=403)
     Session(base).call("GET", url, expected=401)
@@ -139,7 +160,7 @@ def exercise(port, expected_name):
         session.call("GET", url, expected=403)
     sender.call("POST", url, payload, expected=403)
     admin.call("PUT", membership, {"mode": "allowlist", "userIds": [a_id, b_id]}, expected=204)
-    assert reader.call("GET", url) == [comment]
+    assert reader.call("GET", url) == reader_rows
     outsider.call("GET", url, expected=403)
     policy = admin.call("GET", f"/Users/{b_id}")["Policy"]
     policy.update(EnableAllFolders=False, EnabledFolders=[], BlockedMediaFolders=[])
@@ -150,20 +171,20 @@ def exercise(port, expected_name):
     saved = admin.call("GET", membership)
     assert saved["mode"] == "allowlist" and [uuid.UUID(id_) for id_ in saved["userIds"]] == [uuid.UUID(a_id)]
     reader.call("GET", url, expected=403)
-    assert sender.call("GET", url) == [comment]
+    assert sender.call("GET", url) == sender_rows
     settings = "/Danmaku/Settings"
     assert sender.call("GET", settings) == {"mode": "all"}
     sender.call("PUT", settings, {"mode": "off"}, expected=403)
     admin.call("PUT", settings, {"mode": "unknown"}, expected=400)
     admin.call("PUT", settings, {"mode": "internal"}, expected=204)
-    assert sender.call("GET", url) == [comment]
+    assert sender.call("GET", url) == sender_rows
     admin.call("PUT", settings, {"mode": "off"}, expected=204)
     sender.call("GET", url, expected=403)
     sender.call("POST", url, payload, expected=403)
     admin.call("PUT", settings, {"mode": "all"}, expected=204)
     check = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tests/Sources/check.py"))
     check["check_sources"](admin, sender, outsider, item)
-    print("Verified new-account defaults, denylist, allowlist, legacy membership, library access, and timed replay.")
+    print("Verified membership, library access, styled comments, per-viewer ownership and idempotent replay.")
 
 
 if __name__ == "__main__":
