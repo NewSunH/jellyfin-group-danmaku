@@ -43,7 +43,7 @@ dotnet publish src/Jellyfin.Plugin.Danmaku/Jellyfin.Plugin.Danmaku.csproj -c Rel
 python3 scripts/package.py zip artifacts/publish artifacts/dist
 ```
 
-CI 从 ZIP 安装插件，启动目标版本的官方 Jellyfin 镜像，检查插件状态、网页入口、配置页、三种模式、账号偏好、影片权限、自动匹配及个人和管理员选源。在装有 Docker、Node、Python 3、curl 和 unzip 的机器上可以运行 `bash scripts/smoke.sh artifacts/dist/Danmaku_0.4.0.0.zip` 复现。[验证工作流](.github/actions/verify/action.yml)
+CI 从 ZIP 安装插件，启动目标版本的官方 Jellyfin 镜像，检查插件状态、网页入口、配置页、三种模式、账号偏好、影片权限、自动匹配及个人和管理员选源。在装有 Docker、Node、Python 3、curl 和 unzip 的机器上可以运行 `bash scripts/smoke.sh artifacts/dist/Danmaku_0.4.0.1.zip` 复现。[验证工作流](.github/actions/verify/action.yml)
 
 ## 跟进 Jellyfin stable
 

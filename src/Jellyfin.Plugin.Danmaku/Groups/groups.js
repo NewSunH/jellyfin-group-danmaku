@@ -1131,7 +1131,7 @@
                 <div class="fieldDescription checkboxFieldDescription">观看和发送站内弹幕。此设置按账号同步，更改后立即保存。</div>
             </div>
             <span role="status" aria-live="polite"></span>
-            <button is="emby-button" type="button" class="raised" hidden>重新读取</button>`;
+            <span hidden><button is="emby-button" type="button" class="raised">重新读取</button></span>`;
         save.before(section);
         const input=section.querySelector('input'), status=section.querySelector('[role=status]'), retry=section.querySelector('button');
         const lifetime=new AbortController(), {signal}=lifetime;
@@ -1140,7 +1140,7 @@
             if (saving) return;
             const read=++revision;
             input.disabled=true;
-            retry.hidden=true;
+            retry.parentElement.hidden=true;
             try {
                 const enabled=await groupPreference(undefined,signal);
                 if (signal.aborted || read!==revision) return;
@@ -1150,7 +1150,7 @@
             } catch {
                 if (signal.aborted || read!==revision) return;
                 status.textContent='暂时无法读取账号设置。';
-                retry.hidden=false;
+                retry.parentElement.hidden=false;
             }
         }
         input.addEventListener('change',async()=>{

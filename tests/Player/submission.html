@@ -6,6 +6,7 @@
 .hide { display: none; }
 .videoOsdBottom .buttons { display: flex; flex-wrap: wrap; align-items: center; }
 .osdTimeText { margin-left: 1em; margin-right: auto; }
+.settingsContainer button.raised { display: inline-flex; }
 </style>
 <div class="videoPlayerContainer"><video class="htmlvideoplayer"></video></div>
 <template id="videoOsd">
@@ -197,6 +198,14 @@ async function checkPersonalSettingsPage() {
     check(!checkbox(),'own preference appeared while editing a different account');
     show('member');
     await until(()=>checkbox()?.checked && !checkbox().disabled,'personal settings could not load before playback');
+    const retry=page.querySelector('[data-dmk-account] button');
+    check(retry.getClientRects().length===0,'the Jellyfin button style exposed retry after a successful read');
+    const failed=nextAccountRead=deferred();
+    window.dispatchEvent(new Event('focus'));
+    failed.resolve(new Response('',{status:503}));
+    await until(()=>retry.getClientRects().length>0,'could not retry an unsuccessful preference read');
+    retry.click();
+    await until(()=>!checkbox().disabled && retry.getClientRects().length===0,'retry was not cleared on recovery');
     checkbox().click();
     await until(()=>!groupEnabled && !checkbox().disabled,'personal settings failed to disable site comments');
     page.dispatchEvent(new Event('viewhide'));
