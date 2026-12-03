@@ -32,6 +32,8 @@
 const nativeFetch = window.fetch.bind(window);
 const item = 'a'.repeat(32), source = 'b'.repeat(32);
 const video = document.querySelector('video');
+const normalFontSize = location.hash === '#compact' ? 27 : 22;
+localStorage.setItem('danmakusize', String(normalFontSize));
 let mediaTime = 2;
 const streamOffset = 10;
 Object.defineProperties(video, {
@@ -148,6 +150,21 @@ function writeDraft(form,text) {
     input.focus();input.value=text;
     input.dispatchEvent(new Event('input',{bubbles:true}));
 }
+const customColor = '#123456';
+function chooseCustomColor(form, value) {
+    const picker = form.elements['dmk-custom-color'];
+    picker.value = value;
+    picker.dispatchEvent(new Event('input', {bubbles:true}));
+    picker.dispatchEvent(new Event('change', {bubbles:true}));
+}
+function checkGroupText(node) {
+    const style = getComputedStyle(node);
+    check(parseFloat(style.fontSize) === normalFontSize + 2, 'group text did not follow the configured size + 2px');
+    check(Number(style.fontWeight) > 700, 'group text should remain heavier than the normal bold preset');
+    check(style.webkitTextStrokeColor === 'rgb(0, 0, 0)' && parseFloat(style.webkitTextStrokeWidth) > 0,
+        'black glyph outline missing');
+    check(style.paintOrder.startsWith('stroke'), 'black outline overlaps the colored glyph fill');
+}
 function tick(time) {mediaTime=time;video.dispatchEvent(new Event('timeupdate'));}
 const entries = text => [...document.querySelectorAll('.dmk-group-comment')].filter(n=>n.textContent===text);
 function canonical(call,id) {
@@ -168,7 +185,17 @@ function inVideo(node) {
     const form=openComposer();
     await until(()=>!form.hidden,'member composer missing');
     writeDraft(form,'Pinned to the top');
-    form.querySelector('[name="dmk-color"][value="#ffd166"]').click();
+    const picker = form.elements['dmk-custom-color'];
+    check(picker?.type === 'color' && picker.getBoundingClientRect().width > 0, 'custom color input unavailable');
+    const pickerBox = picker.getBoundingClientRect(), dialogBox = form.closest('dialog').getBoundingClientRect();
+    check(pickerBox.left >= dialogBox.left && pickerBox.right <= dialogBox.right, 'custom picker overflows the panel');
+    chooseCustomColor(form, customColor);
+    form.querySelector('[name="dmk-color"][value="#ff5252"]').click();
+    check(picker.value === '#ff5252', 'custom picker did not follow a preset');
+    // The native picker may preview values before the user cancels.
+    picker.value = '#191919';
+    picker.dispatchEvent(new Event('input', {bubbles:true}));
+    picker.value = '#ff5252';
     form.querySelector('[name="dmk-placement"][value="top"]').click();
     // A read initiated before the send may arrive afterwards with an old snapshot.
     const stale=nextRead=deferred();
@@ -178,15 +205,19 @@ function inVideo(node) {
     await until(()=>posts.length===1,'send did not reach the API');
     const first=posts[0], text=first.body.text;
     check(first.body.positionMs===22375,'draft time used instead of the click time + stream offset');
-    check(first.body.color==='#ffd166' && first.body.mode==='top','format was lost in transit');
+    check(first.body.color==='#ff5252' && first.body.mode==='top','red preset or placement was lost in transit');
     await until(()=>entries(text).length===1,'local echo did not appear before acknowledgment');
     const echo=entries(text)[0];
     check(inVideo(echo),'paused optimistic echo is outside the picture');
-    const own=getComputedStyle(echo), other=getComputedStyle(entries(peer.text)[0]);
-    check(own.borderTopWidth==='1px' && own.borderTopStyle==='solid','own outer border missing');
-    check(+own.fontWeight>=600 && +other.fontWeight>=600 && other.borderTopStyle==='solid','group styling missing');
-    check(own.color==='rgb(255, 209, 102)' && echo.dataset.mode==='top','palette or pinned mode lost');
-    check(own.borderTopColor==='rgb(255, 159, 69)' && other.borderTopColor==='rgb(88, 167, 255)','own/peer frame colors');
+    const peerNode=entries(peer.text)[0], own=getComputedStyle(echo), other=getComputedStyle(peerNode);
+    checkGroupText(echo);
+    checkGroupText(peerNode);
+    check(own.borderTopStyle==='solid' && own.borderTopColor==='rgb(255, 159, 69)','own orange frame missing');
+    check(parseFloat(own.borderTopWidth)>1 || (own.boxShadow.includes('inset') && own.boxShadow.includes(own.borderTopColor)),
+        'own orange frame did not gain thickness');
+    check(other.borderTopWidth==='0px' && other.boxShadow==='none' && other.color==='rgb(255, 255, 255)',
+        'legacy peer should have white text and no outer frame');
+    check(own.color==='rgb(255, 82, 82)' && echo.dataset.mode==='top','red preset or pinned mode lost');
     const firstRow=canonical(first,'canonical-first');
     first.resolve(Response.json(firstRow));
     await wait(30);
@@ -197,12 +228,20 @@ function inVideo(node) {
     await wait(30);
     check(entries(text).length===1 && entries(text)[0]===echo,'ack or stale read removed/replayed the first echo');
 
-    const secondForm=openComposer();
+    let secondForm=openComposer();
+    chooseCustomColor(secondForm, customColor);
+    check(!secondForm.querySelector('[name="dmk-color"]:checked'), 'preset still selected for a custom color');
+    secondForm.closest('dialog').querySelector('.dmk-close').click();
+    await until(()=>!document.querySelector('#danmakuPanel'), 'could not close custom color draft');
+    secondForm=openComposer();
+    check(secondForm.elements['dmk-custom-color'].value===customColor, 'reopening the draft lost the custom color');
     writeDraft(secondForm,'Pinned to the bottom');
     secondForm.querySelector('[name="dmk-placement"][value="bottom"]').click();
     secondForm.requestSubmit();
     await until(()=>posts.length===2 && entries('Pinned to the bottom').length===1,'second local echo missing');
     const second=posts[1], secondRow=canonical(second,'canonical-second'), secondEcho=entries(second.body.text)[0];
+    check(second.body.color===customColor && getComputedStyle(secondEcho).color==='rgb(18, 52, 86)',
+        'custom dark color lost in the body or local echo');
     check(inVideo(secondEcho) && secondEcho.getBoundingClientRect().top>echo.getBoundingClientRect().top,'top/bottom placement');
     secondForm.requestSubmit();
     check(posts.length===2,'double submit issued a second POST');
@@ -224,6 +263,7 @@ function inVideo(node) {
     tick(12.875);
     thirdForm.requestSubmit();
     await until(()=>posts.length===4,'retry not sent');
+    check(posts[3].body.color===customColor, 'retry lost the selected custom color');
     check(JSON.stringify(posts[2].body)===JSON.stringify(posts[3].body),'retry changed request ID, format, or timestamp');
     const thirdRow=canonical(posts[3],'canonical-third');
     posts[3].resolve(Response.json(thirdRow));
@@ -237,6 +277,8 @@ function inVideo(node) {
     check(!entries(text).length && !entries(thirdRow.text).length,'late refresh resurrected expired comments');
     tick(12.5);video.dispatchEvent(new Event('seeked'));
     await until(()=>entries(text).length===1,'intentional seek did not replay the saved timestamp');
+    check(getComputedStyle(entries(text)[0]).color==='rgb(255, 82, 82)' &&
+        getComputedStyle(entries(second.body.text)[0]).color==='rgb(18, 52, 86)', 'saved colors changed on replay');
 
     // Direct playback uses the native video timeline even if the latest progress report is stale.
     await report(true,'DirectPlay',-2);
@@ -265,6 +307,11 @@ function inVideo(node) {
     failPolicyOnce=true;
     await report();
     await until(()=>document.querySelector('#danmakuControl'),'paused player did not recover after temporary settings failure',8000);
+    tick(12.5);
+    await until(()=>entries(second.body.text).length===1,'new session did not reload the saved comment');
+    const restored=entries(second.body.text)[0];
+    checkGroupText(restored);
+    check(getComputedStyle(restored).color==='rgb(18, 52, 86)','new session did not restore the custom color');
     return {passed:true};
 })().catch(error=>({error:error.message})).then(result=>nativeFetch('/result',{method:'POST',body:JSON.stringify(result)}));
 </script>

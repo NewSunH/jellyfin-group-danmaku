@@ -6,7 +6,7 @@
 
     const modes = ['all', 'internal', 'off'];
     const modeLabels = {all:'全部', internal:'仅站内', off:'关闭'};
-    const palette = [['#ffffff','白色'],['#ffd166','黄色'],['#73c7ff','蓝色'],
+    const palette = [['#ffffff','白色'],['#ff5252','红色'],['#ffd166','黄色'],['#73c7ff','蓝色'],
         ['#81dfae','绿色'],['#ffa6c9','粉色'],['#c8afff','紫色']];
     const placements = [['scroll','滚动'],['top','置顶'],['bottom','置底']];
     const sourceLabels = {
@@ -420,12 +420,16 @@
 #danmakuPanel .dmk-send{border:0;border-radius:.46rem;background:#a9e5f7;color:#092734;padding:.4rem .8rem;font-weight:650}
 #danmakuPanel .dmk-send:disabled{opacity:.45;cursor:default}
 #danmakuPanel .dmk-formats{display:flex;align-items:center;justify-content:space-between;gap:.25rem .5rem;flex-wrap:wrap;margin-top:.5rem}
-#danmakuPanel .dmk-formats fieldset{display:flex;align-items:center;margin:0;padding:0;border:0;min-width:0}
+#danmakuPanel .dmk-formats fieldset{display:flex;align-items:center;flex-wrap:wrap;margin:0;padding:0;border:0;min-width:0}
 #danmakuPanel .dmk-formats label{display:inline-flex;position:relative;align-items:center;justify-content:center;min-width:1.55rem;min-height:1.8rem;cursor:pointer}
 #danmakuPanel .dmk-formats input{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:inherit}
 #danmakuPanel .dmk-formats input:focus-visible+span{outline:2px solid #79dcfa;outline-offset:2px}
 #danmakuPanel .dmk-swatch{display:grid;place-items:center;border-radius:50%;width:1.05rem;height:1.05rem;background:var(--ink);color:#10202d;font: bold .8rem/1 system-ui}
 #danmakuPanel .dmk-formats input:checked+.dmk-swatch::after{content:'✓'}
+#danmakuPanel .dmk-custom-choice{display:inline-flex;align-items:center;gap:.27rem;padding:.12rem .35rem;border-radius:.3rem;color:#b8c4d4;font-size:.8rem}
+#danmakuPanel .dmk-custom-choice::before{content:"";width:.9rem;height:.9rem;border:1px solid #ffffff70;border-radius:50%;background:conic-gradient(#ff5252,#ffd166,#81dfae,#73c7ff,#c8afff,#ff5252)}
+#danmakuPanel .dmk-custom-choice[data-selected]{background:#33465a;color:#d4f3ff}
+#danmakuPanel .dmk-custom-choice[data-selected]::before{background:var(--ink)}
 #danmakuPanel .dmk-placement{padding:.16rem .4rem;border-radius:.3rem;color:#b8c4d4;font-size:.8rem}
 #danmakuPanel .dmk-formats input:checked+.dmk-placement{background:#33465a;color:#d4f3ff}
 #danmakuPanel .dmk-feedback:not(:empty),#danmakuPanel .dmk-source:not(:empty){margin:.55rem 0 0;color:#b4c1d0;font-size:.8rem;overflow-wrap:anywhere}
@@ -504,7 +508,8 @@
         <div class="dmk-inputrow"><input id="dmk-message" type="text" autocomplete="off" maxlength="240" placeholder="在这一刻说点什么…" aria-label="群内弹幕内容"><button class="dmk-send" type="submit" disabled>发送</button></div>
         <div class="dmk-formats">
             <fieldset aria-label="文字颜色">${palette.map(([value,label])=>
-                `<label title="${label}"><input type="radio" name="dmk-color" value="${value}" aria-label="${label}"><span class="dmk-swatch" style="--ink:${value}" aria-hidden="true"></span></label>`).join('')}</fieldset>
+                `<label title="${label}"><input type="radio" name="dmk-color" value="${value}" aria-label="${label}"><span class="dmk-swatch" style="--ink:${value}" aria-hidden="true"></span></label>`).join('')}
+                <label title="自选文字颜色"><input type="color" name="dmk-custom-color" aria-label="自选文字颜色"><span class="dmk-custom-choice" aria-hidden="true">自选</span></label></fieldset>
             <fieldset aria-label="弹幕位置">${placements.map(([value,label])=>
                 `<label><input type="radio" name="dmk-placement" value="${value}"><span class="dmk-placement">${label}</span></label>`).join('')}</fieldset>
         </div>
@@ -528,16 +533,29 @@
 
         const form=dialog.querySelector('form');
         const input=form.querySelector('#dmk-message');
+        const picker=form.elements['dmk-custom-color'];
+        picker.value=ctx.draft.color;
         input.addEventListener('keydown',event=>{
             if (event.key==='Enter' && event.isComposing) event.preventDefault();
         });
-        form.addEventListener('input',()=>{
+        function updateDraft() {
             ctx.draft.text=input.value;
-            ctx.draft.color=form.elements['dmk-color'].value;
             ctx.draft.mode=form.elements['dmk-placement'].value;
             ctx.feedback='';
             updateComposer(ctx,form);
             dialog.querySelector('.dmk-feedback').textContent='';
+        }
+        form.addEventListener('input',event=>{
+            if (event.target===picker) return; // The native dialog can still cancel a preview.
+            if (event.target.name==='dmk-color') {
+                ctx.draft.color=event.target.value;
+                picker.value=ctx.draft.color;
+            }
+            updateDraft();
+        });
+        picker.addEventListener('change',()=>{
+            ctx.draft.color=picker.value;
+            updateDraft();
         });
         form.addEventListener('submit',event=>{
             event.preventDefault();
@@ -588,7 +606,11 @@
         const busy=Boolean(ctx.pending?.operation);
         if (input.value!==ctx.draft.text) input.value=ctx.draft.text;
         input.readOnly=busy;
-        form.elements['dmk-color'].value=ctx.draft.color;
+        const colors=form.elements['dmk-color'];
+        for (const option of colors) option.checked=option.value===ctx.draft.color;
+        const choice=form.querySelector('.dmk-custom-choice');
+        choice.toggleAttribute('data-selected',!colors.value);
+        choice.style.setProperty('--ink',ctx.draft.color);
         form.elements['dmk-placement'].value=ctx.draft.mode;
         for (const field of form.querySelectorAll('fieldset')) field.disabled=busy;
         send.disabled=busy || !ctx.draft.text.trim();
@@ -751,18 +773,18 @@
     const fixedDurationMs = 4000;
     const groupInset = 8;
 
-    function createGroupRow(comment, mode, prefs, width, duration, elapsed) {
+    function createGroupRow(comment, mode, width, duration, elapsed) {
         const node = document.createElement('span');
         node.className = 'dmk-group-comment';
         node.dataset.mode = mode;
         node.dataset.mine = String(comment.isMine === true);
         node.textContent = comment.text;
-        node.style.cssText = 'position:absolute;box-sizing:border-box;width:max-content;padding:1px .28em;' +
-            'border:1px solid;border-radius:2px;line-height:1.35;font-weight:700;text-shadow:0 1px 2px #000;';
-        node.style.borderColor = comment.isMine ? '#ff9f45' : '#58a7ff';
+        node.style.cssText = 'position:absolute;box-sizing:border-box;width:max-content;padding:1px;line-height:1.35';
+        if (comment.isMine) {
+            Object.assign(node.style, {padding:'1px .28em', border:'1px solid #ff9f45', borderRadius:'2px',
+                boxShadow:'inset 0 0 0 .5px #ff9f45'});
+        }
         node.style.color = /^#[\da-f]{6}$/i.test(comment.color) ? comment.color : '#ffffff';
-        node.style.fontSize = prefs.fontSize+'px';
-        node.style.fontFamily = prefs.fontFamily;
         groupLayer.append(node);
         if (mode !== 'scroll') {
             Object.assign(node.style, {left:'50%', transform:'translateX(-50%)', textAlign:'center',
@@ -780,10 +802,10 @@
         return {node, mode, effect, height:0};
     }
 
-    function placeGroupRows(height, prefs) {
-        const pitch = Math.ceil(prefs.fontSize*1.35 + 7);
+    function placeGroupRows(height, fontSize, heightRatio) {
+        const pitch = Math.ceil(fontSize*1.35 + 7);
         const count = Math.max(1,Math.floor((height-2*groupInset)/pitch));
-        const scrollLanes = Math.min(6,count,Math.max(1,Math.floor(height*prefs.heightRatio/pitch)));
+        const scrollLanes = Math.min(6,count,Math.max(1,Math.floor(height*heightRatio/pitch)));
         const load = Array(count).fill(0);
         // Reserve pinned boxes first. Keep moving boxes on their previous lane when possible.
         const current = [...rows.values()];
@@ -813,7 +835,8 @@
         if (!groupLayer) {
             groupLayer=document.createElement('div'); groupLayer.className='danmaku-group-layer';
             groupLayer.setAttribute('aria-hidden','true');
-            groupLayer.style.cssText='position:fixed;pointer-events:none;overflow:hidden;z-index:5';
+            groupLayer.style.cssText='position:fixed;pointer-events:none;overflow:hidden;z-index:5;' +
+                'font-weight:800;-webkit-text-stroke:2px #000;paint-order:stroke fill';
         }
         if (groupLayer.parentElement!==parent) parent.append(groupLayer);
         const p=ctx.prefs;
@@ -823,10 +846,13 @@
         const bottom=toolbar?.height ? Math.min(rect.bottom,Math.max(toolbar.top,rect.bottom-rect.height*.3)) : rect.bottom;
         const height=bottom-top;
         let layoutChanged=groupLayer.style.height!==height+'px';
-        const key=[rect.width,p.fontSize,p.fontFamily,p.speed,p.heightRatio].join(',');
+        const fontSize=p.fontSize+2;
+        const key=[rect.width,fontSize,p.fontFamily,p.speed,p.heightRatio].join(',');
         if (geometry!==key) {
             for (const row of rows.values()) {row.effect?.cancel();row.node.remove();}
             rows.clear();geometry=key;
+            groupLayer.style.fontSize=fontSize+'px';
+            groupLayer.style.fontFamily=p.fontFamily;
         }
         Object.assign(groupLayer.style,{left:rect.left+'px',top:top+'px',width:rect.width+'px',
             height:height+'px',opacity:p.opacity});
@@ -849,7 +875,7 @@
             visible.add(key);
             let row=rows.get(key);
             if (!row) {
-                row=createGroupRow(c,mode,p,rect.width,duration,elapsed);
+                row=createGroupRow(c,mode,rect.width,duration,elapsed);
                 rows.set(key,row);
                 layoutChanged=true;
             }
@@ -863,7 +889,7 @@
             row.effect?.cancel();row.node.remove();rows.delete(id);
             layoutChanged=true;
         }
-        if (layoutChanged) placeGroupRows(height,p);
+        if (layoutChanged) placeGroupRows(height,fontSize,p.heightRatio);
     }
 
     function observe(report,stopped) {

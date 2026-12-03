@@ -17,7 +17,7 @@ https://github.com/NewSunH/jellyfin-group-danmaku/releases/latest/download/manif
 
 ## 弹幕来源和保存位置
 
-- **发送格式**可选择文字颜色，以及滚动、固定置顶、固定置底。站内弹幕用粗体和细方框显示，自己的方框为橙色，其他成员的方框为蓝色。点击发送或回车提交时读取当前播放位置，本次播放立即显示。网络重试沿用第一次发送的时间和编号。
+- **发送格式**可从包含红色的预设色中选择，也可用调色盘自选颜色。位置支持滚动、固定置顶和固定置底。站内弹幕比设置中的普通字号大 2px，使用粗体和黑色描边。只有自己发送的弹幕带橙色细框。点击发送或回车提交时读取当前播放位置，本次播放立即显示。网络重试沿用第一次发送的时间和编号。
 - **站内成员策略**同时控制读和发。黑名单排除勾选的账号，留空时也允许将来新建的账号。白名单只允许勾选的账号，留空时所有账号都被排除。管理员可以全选或清空当前账号列表。切换并保存策略后，已有留言跟随新策略，媒体库本身的影片权限仍然生效。
 - **站内留言**按媒体条目、剪辑版本和播放时间保存。内容位于 Jellyfin 数据目录的 `danmaku-group/`。可随数据目录一起备份。本版支持异步回放，重新打开影片会加载最新投稿。
 - **播放模式**分为“站内和外部弹幕”“仅站内弹幕”和“关闭弹幕”。全站上限在插件管理页设置，每位观众可以在播放面板里进一步收紧，个人偏好保存在当前浏览器。仅站内模式跳过外部查找和本地 XML。全站关闭时隐藏播放入口，同时停止提供弹幕读写。
@@ -42,7 +42,7 @@ dotnet publish src/Jellyfin.Plugin.Danmaku/Jellyfin.Plugin.Danmaku.csproj -c Rel
 python3 scripts/package.py zip artifacts/publish artifacts/dist
 ```
 
-CI 从 ZIP 安装插件，启动目标版本的官方 Jellyfin 镜像，检查插件状态、网页入口、配置页、三种模式、群组权限、自动匹配及手动覆盖。在装有 Docker、Node、Python 3、curl 和 unzip 的机器上可以运行 `bash scripts/smoke.sh artifacts/dist/Danmaku_0.3.2.0.zip` 复现。[验证工作流](.github/actions/verify/action.yml)
+CI 从 ZIP 安装插件，启动目标版本的官方 Jellyfin 镜像，检查插件状态、网页入口、配置页、三种模式、群组权限、自动匹配及手动覆盖。在装有 Docker、Node、Python 3、curl 和 unzip 的机器上可以运行 `bash scripts/smoke.sh artifacts/dist/Danmaku_0.3.3.0.zip` 复现。[验证工作流](.github/actions/verify/action.yml)
 
 ## 跟进 Jellyfin stable
 
