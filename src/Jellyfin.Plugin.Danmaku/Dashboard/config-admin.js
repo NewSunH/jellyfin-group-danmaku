@@ -1,13 +1,13 @@
 ;(() => {
     'use strict';
 
-    async function request(path, query, body, signal) {
+    async function request(path, query, body, signal, method) {
         const client = window.ApiClient;
         const url = new URL(client.getUrl(path), location.href);
         if (url.origin !== location.origin) throw Error('只能连接当前 Jellyfin 服务器。');
         for (const [key, value] of Object.entries(query || {})) url.searchParams.set(key, value);
         const response = await fetch(url, {
-            method: body === undefined ? 'GET' : 'PUT', redirect: 'error',
+            method: method || (body === undefined ? 'GET' : 'PUT'), redirect: 'error',
             headers: { Authorization: 'MediaBrowser Token="' + client.accessToken() + '"', 'Content-Type': 'application/json' },
             credentials: 'same-origin', cache: 'no-store', signal,
             body: body === undefined ? undefined : JSON.stringify(body)
@@ -45,20 +45,48 @@
         const kind = form.querySelector('#dm-kind');
         const id = form.querySelector('#dm-source-id');
         const candidates = form.querySelector('#dm-candidates');
+        const address = form.querySelector('#dm-override-url');
+        const lookupTitle = form.querySelector('#dm-lookup-title');
+        const lookupEpisode = form.querySelector('#dm-lookup-episode');
         const controls = form.querySelector('[data-source-controls]');
         let revision = 0;
         let current = null;
         const sourcePath = suffix => 'Danmaku/Sources/Items/' + current + '/' + suffix;
 
-        function reset() {
-            current = null;
-            controls.disabled = true;
+        function clearCandidates() {
+            revision++;
             candidates.hidden = true;
             candidates.replaceChildren();
             id.value = '';
-            kind.value = 'dandanplay';
-            return ++revision;
         }
+
+        function showKind() {
+            const custom = kind.value === 'custom';
+            form.querySelector('[data-custom-provider]').hidden = !custom;
+            address.disabled = !custom;
+            address.required = custom;
+            const lookup = kind.value !== 'bilibili';
+            form.querySelector('[data-lookup]').hidden = !lookup;
+            lookupEpisode.disabled = !lookup;
+        }
+
+        function serviceAddress() {
+            if (kind.value !== 'custom') return null;
+            if (!address.value.trim() || !address.checkValidity()) throw Error('请填写本条目的弹幕服务地址。');
+            return address.value.trim().replace(/\/+$/, '');
+        }
+
+        function reset() {
+            current = null;
+            controls.disabled = true;
+            clearCandidates();
+            address.value = lookupTitle.value = lookupEpisode.value = '';
+            kind.value = 'dandanplay';
+            showKind();
+            return revision;
+        }
+        kind.onchange = () => { clearCandidates(); showKind(); };
+        address.oninput = lookupTitle.oninput = lookupEpisode.oninput = clearCandidates;
 
         async function selectItem(value) {
             const seq = reset();
@@ -68,7 +96,9 @@
                 const saved = await get(sourcePath('Override'));
                 if (seq !== revision) return;
                 id.value = saved.episodeId ?? '';
-                kind.value = saved.kind || 'dandanplay';
+                address.value = saved.baseUrl || '';
+                kind.value = saved.baseUrl ? 'custom' : saved.kind || 'dandanplay';
+                showKind();
                 controls.disabled = false;
                 message(form, saved.episodeId ? '当前使用管理员指定的来源。' : '当前使用自动匹配。');
             } catch (error) { if (seq === revision) message(form, error.message); }
@@ -108,11 +138,14 @@
         };
         episodes.onchange = () => selectItem(episodes.value);
         form.querySelector('[data-action="candidates"]').onclick = async () => {
-            const seq = revision;
+            const seq = ++revision;
             candidates.hidden = true;
             message(form,'正在查找候选弹幕…');
             try {
-                const data = await get(sourcePath('Candidates'));
+                if (!lookupEpisode.checkValidity()) throw Error('弹幕库集号应为正整数。');
+                const data = await get(sourcePath('Candidates'), null, {
+                    baseUrl:serviceAddress(), title:lookupTitle.value.trim(), episodeNumber:lookupEpisode.value ? Number(lookupEpisode.value) : null
+                }, 'POST');
                 if (seq !== revision) return;
                 candidates.replaceChildren(new Option('选择候选条目',''));
                 for (const row of data.candidates) candidates.add(new Option([row.title,row.episodeTitle,row.episodeId].filter(Boolean).join(' · '), row.episodeId));
@@ -121,14 +154,15 @@
                 message(form, data.candidates.length ? '选中候选项后保存。' : messages[data.status] || '没有搜到候选项，可以手动填写编号。');
             } catch (error) { if (seq === revision) message(form,error.message); }
         };
-        candidates.onchange = () => { if (candidates.value) { kind.value = 'dandanplay'; id.value = candidates.value; } };
+        candidates.onchange = () => { if (candidates.value) id.value = candidates.value; };
         const saveOverride = async episodeId => {
             if (!current) throw Error('请先选择媒体。');
             const seq = revision;
-            await get(sourcePath('Override'),null,{episodeId,kind:kind.value});
+            await get(sourcePath('Override'),null,{episodeId,kind:kind.value === 'bilibili' ? 'bilibili' : 'dandanplay',
+                baseUrl:episodeId === null ? null : serviceAddress()});
             if (seq !== revision) return;
-            if (episodeId === null) { id.value = ''; kind.value = 'dandanplay'; }
-            message(form,episodeId === null ? '已恢复自动匹配。' : '已保存指定来源。');
+            if (episodeId === null) { await selectItem(current); return; }
+            message(form,'已保存指定来源。');
         };
         onSubmit(form,async () => {
             const number = Number(id.value);
@@ -144,7 +178,7 @@
         page.danmakuRequest?.abort();
         const controller = new AbortController();
         page.danmakuRequest = controller;
-        const get = (path,query,body) => request(path,query,body,controller.signal);
+        const get = (path,query,body,method) => request(path,query,body,controller.signal,method);
         const section = key => page.querySelector('[data-section="'+key+'"]');
         async function load(form, init) {
             form.querySelector('[type="submit"]').disabled = true;

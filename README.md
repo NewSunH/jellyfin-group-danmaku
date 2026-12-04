@@ -22,8 +22,9 @@ https://github.com/NewSunH/jellyfin-group-danmaku/releases/latest/download/manif
 - **站内留言**按媒体条目、剪辑版本和播放时间保存。内容位于 Jellyfin 数据目录的 `danmaku-group/`。可随数据目录一起备份。本版支持异步回放，重新打开影片会加载最新投稿。
 - **播放模式**分为“站内和外部弹幕”“仅站内弹幕”和“关闭弹幕”。全站上限在插件管理页设置，每位观众可以在播放面板里进一步收紧，这项设备显示偏好保存在当前浏览器。仅站内模式跳过外部查找和本地 XML。全站关闭时隐藏播放入口，同时停止提供弹幕读写。
 - **自动匹配**在插件管理页填写弹弹play或兼容服务的 API 地址。官方接口需要 App ID 和 App Secret。服务器为有影片权限的观众按媒体库片名、原名、年份、季集等信息查找，搜索会将匹配所需的片名等信息发给配置的服务。剧集应先正确刮削。可用候选有歧义时留给管理员选择。
+- **使用 152468 公共弹幕源**（插件 0.4.1.0 起）可在 **控制台 → 插件 → Danmaku → 自动匹配服务** 填入 `https://danmaku-api.152468.xyz`，App ID 和 App Secret 留空，保存。全站播放模式选“站内和外部弹幕”，播放器选“全部”。默认直接搜索分集；分集搜索返回 HTTP 404 时，再按片名搜索作品，从作品详情按季和集号匹配正片。特典也可从候选中手动选择。
 - **个人选源**在播放面板切到 **全部 → 本集弹幕源**。可以从候选中选择，也可以填写弹弹play节目编号或哔哩哔哩 CID。选择按当前账号和单集保存在 Jellyfin 数据库中。清除后恢复自动匹配。
-- **管理员指定来源**在插件管理页按片名搜索电影或单集，保存后对所有有观看权限的账号生效。管理员绑定期间，该集的个人选源为只读。解除绑定后，各账号先使用自己保存的来源，没有个人选择时自动匹配。CID 对应视频分 P。服务配置和管理员绑定存放在 Jellyfin 数据目录的 `danmaku-sources/`，备份请按含凭据的数据处理。
+- **管理员矫正单片或单集的弹幕匹配**。在插件管理页的 **为单部影片或单集指定来源** 搜索媒体库并选中条目。要从其他弹幕库取这一集，选 **为本条目指定其他服务**，填写服务地址。在 **弹幕库片名** 输入该源使用的名字，必要时填写该源的集号，点击 **查找候选弹幕**，选中具体分集并 **保存指定来源**。已知节目编号可直接填写；哔哩哔哩分 P 可选 CID。绑定只作用于选中的 Jellyfin 条目，对有观看权限的账号生效。点击 **恢复自动匹配** 即可解除，全站服务与 Jellyfin 媒体元数据独立于该规则。已有个人选源的账号会恢复个人选择。服务配置和管理员绑定存放在 Jellyfin 数据目录的 `danmaku-sources/`，备份请按含凭据的数据处理。
 - **本地 XML**可通过同服务器的 XML 插件提供。使用自动匹配时，若服务未配置、没有匹配、候选有歧义或匹配结果没有留言，播放器会尝试读取现有 XML。[XML 下载插件](https://github.com/cxfksword/jellyfin-plugin-danmu)
 
 从旧版升级时，插件会把原名单换算成当时已有账号的初始开关。旧白名单内或旧黑名单外的账号初始开启，其他账号初始关闭。之后每位用户都可自行更改，新建账号默认开启。已有留言、影片权限和管理员指定的来源继续生效。
@@ -43,7 +44,7 @@ dotnet publish src/Jellyfin.Plugin.Danmaku/Jellyfin.Plugin.Danmaku.csproj -c Rel
 python3 scripts/package.py zip artifacts/publish artifacts/dist
 ```
 
-CI 从 ZIP 安装插件，启动目标版本的官方 Jellyfin 镜像，检查插件状态、网页入口、配置页、三种模式、账号偏好、影片权限、自动匹配及个人和管理员选源。在装有 Docker、Node、Python 3、curl 和 unzip 的机器上可以运行 `bash scripts/smoke.sh artifacts/dist/Danmaku_0.4.0.1.zip` 复现。[验证工作流](.github/actions/verify/action.yml)
+CI 从 ZIP 安装插件，启动目标版本的官方 Jellyfin 镜像，检查插件状态、网页入口、配置页、三种模式、账号偏好、影片权限、自动匹配及个人和管理员选源。在装有 Docker、Node、Python 3、curl 和 unzip 的机器上可以运行 `bash scripts/smoke.sh artifacts/dist/Danmaku_0.4.1.0.zip` 复现。[验证工作流](.github/actions/verify/action.yml)
 
 ## 跟进 Jellyfin stable
 

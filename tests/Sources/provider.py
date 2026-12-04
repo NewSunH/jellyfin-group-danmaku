@@ -13,10 +13,13 @@ class Provider(BaseHTTPRequestHandler):
         if self.headers.get("Authorization") or self.headers.get("X-AppId"):
             self.send_error(403)
             return
-        if parts[:1] not in (["normal"], ["ambiguous"], ["fallback"], ["empty"]) or parts[1:4] != ["fixture", "api", "v2"]:
+        if parts[:1] not in (["normal"], ["ambiguous"], ["fallback"], ["empty"], ["catalog"], ["limited"]) or parts[1:4] != ["fixture", "api", "v2"]:
             self.send_error(404)
             return
         if parts[4:] == ["search", "episodes"]:
+            if parts[0] in ("catalog", "limited"):
+                self.send_error(404 if parts[0] == "catalog" else 429)
+                return
             title = parse_qs(url.query).get("anime", [""])[0]
             if not title.startswith("Danmaku CI"):
                 self.send_error(400)
@@ -30,9 +33,35 @@ class Provider(BaseHTTPRequestHandler):
             elif parts[0] in ("fallback", "empty"):
                 rows.append(hit(121, "bahamut"))
             result = {"success": True, "animes": rows}
-        elif len(parts) == 6 and parts[4] == "comment" and parts[5] in ("120", "121"):
+        elif parts[4:] == ["search", "anime"] and parts[0] in ("catalog", "limited"):
+            keyword = parse_qs(url.query).get("keyword", [""])[0]
+            if not keyword.startswith("Danmaku CI") and keyword != "修正片名":
+                self.send_error(400)
+                return
+            result = {"success": True, "animes": [
+                {"bangumiId": "show-9", "animeId": 9, "animeTitle": "星轨", "type": "tvseries"},
+                {"animeId": 8, "animeTitle": "Danmaku CI", "type": "movie", "startDate": "2025-04-18T00:00:00"}]}
+            if keyword == "修正片名":
+                result["animes"] = [{"animeId": 99, "animeTitle": keyword, "type": "tvseries"}]
+        elif parts[4:6] == ["bangumi", "99"]:
+            result = {"success": True, "bangumi": {"animeId": 99, "animeTitle": "修正片名", "type": "tvseries",
+                      "episodes": [{"episodeId": 122, "episodeNumber": "7", "episodeTitle": "第七集"}]}}
+        elif parts[4:6] == ["bangumi", "show-9"]:
+            result = {"success": True, "bangumi": {"bangumiId": "show-9", "animeTitle": "星轨", "type": "tvseries",
+                      "titles": [{"title": "Danmaku CI"}], "episodes": [
+                          {"episodeId": 122, "episodeNumber": "S1", "episodeTitle": "第1话 特典"},
+                          {"episodeId": 120, "episodeNumber": "1", "episodeTitle": "开场"},
+                          {"episodeId": 121, "episodeNumber": "2", "episodeTitle": "回家"}]}}
+        elif parts[4:6] == ["bangumi", "8"]:
+            result = {"success": True, "bangumi": {"animeId": 8, "animeTitle": "Danmaku CI", "type": "movie",
+                      "episodes": [{"episodeId": 120, "episodeNumber": "1", "episodeTitle": "正片"},
+                                   {"episodeId": 122, "episodeNumber": "C1", "episodeTitle": "预告片"}]}}
+        elif len(parts) == 6 and parts[4] == "comment" and parts[5] in ("120", "121", "122"):
+            assert parse_qs(url.query)["withRelated"] == ["true"]
             conversion = parse_qs(url.query)["chConvert"][0]
             label = {"0": "Public source ", "1": "简体弹幕 ", "2": "繁體彈幕 "}[conversion]
+            if parts[0] == "catalog" and parts[5] == "122":
+                label = "Catalog correction "
             self.reads[self.path] = self.reads.get(self.path, 0) + 1
             result = {"comments": [{"p": "1.25,1,16777215,fixture", "m": label + parts[5], "cid": 44 + self.reads[self.path]},
                                    {"p": "-1,1,16777215,user", "m": "Invalid time is discarded", "cid": 46}]}

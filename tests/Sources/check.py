@@ -91,4 +91,36 @@ def check_sources(admin, sender, outsider, restricted, second_device, item, epis
     admin.call("PUT", settings, {"mode": "all"}, expected=204)
     admin.call("PUT", override, {"episodeId": None}, expected=204)
     assert sender.call("GET", read)["status"] == "ambiguous"
+    configure("limited")
+    assert sender.call("GET", read)["status"] == "unavailable"
+    configure("catalog")
+    film = sender.call("GET", read)
+    assert (film["status"], film["episodeId"]) == ("matched", 120)
+    for path, episode_id in ((first, 120), (second, 121)):
+        episode = sender.call("GET", path + "/Comments?chConvert=1")
+        assert (episode["status"], episode["episodeId"]) == ("matched", episode_id)
+        assert episode["comments"][0]["m"] == f"简体弹幕 {episode_id}"
+    assert 122 in {c["episodeId"] for c in sender.call("GET", first + "/Candidates")["candidates"]}
+    admin.call("PUT", first + "/Override", {"episodeId": 122}, expected=204)
+    extra = sender.call("GET", first + "/Comments")
+    assert (extra["status"], extra["episodeId"]) == ("manual", 122)
+    admin.call("PUT", first + "/Override", {"episodeId": None}, expected=204)
+    configure("normal")
+    alternate = "http://127.0.0.1:19491/catalog/fixture/api/v2"
+    lookup = {"baseUrl": alternate, "title": "修正片名", "episodeNumber": 7}
+    sender.call("POST", first + "/Candidates", lookup, expected=403)
+    choices = admin.call("POST", first + "/Candidates", lookup)
+    assert [c["episodeId"] for c in choices["candidates"]] == [122]
+    binding = {"episodeId": 122, "kind": "dandanplay", "baseUrl": alternate}
+    sender.call("PUT", first + "/Preference", binding, expected=400)
+    admin.call("PUT", first + "/Override", {**binding, "baseUrl": "invalid"}, expected=400)
+    admin.call("PUT", first + "/Override", binding, expected=204)
+    assert admin.call("GET", first + "/Override")["baseUrl"] == alternate
+    pinned = outsider.call("GET", first + "/Comments")
+    assert pinned["binding"] == "admin" and pinned["comments"][0]["m"] == "Catalog correction 122"
+    assert "baseUrl" not in outsider.call("GET", first + "/Preference")
+    assert admin.call("GET", second + "/Override").get("episodeId") is None
+    assert sender.call("GET", read)["comments"][0]["m"] == "Public source 120"
+    admin.call("PUT", first + "/Override", clear, expected=204)
+    assert sender.call("GET", first + "/Comments")["binding"] == "auto"
     print("Verified automatic, personal and locked sources, account and episode isolation, and provider settings.")

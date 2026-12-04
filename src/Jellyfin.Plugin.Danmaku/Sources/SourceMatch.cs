@@ -14,6 +14,7 @@ public sealed record Candidate(
     [property:JsonPropertyName("title")] string Title,
     [property:JsonPropertyName("episodeTitle")] string EpisodeTitle);
 internal sealed record MatchResult(string Status, IReadOnlyList<Candidate> Preferred, IReadOnlyList<Candidate> Candidates);
+internal readonly record struct SourceWork(JsonElement Data, int? StartYear = null);
 
 internal static partial class SourceMatch
 {
@@ -55,45 +56,78 @@ internal static partial class SourceMatch
         return (key, index, number);
     }
 
+    internal static bool TitleMatches(string title, TitleMetadata item)
+    {
+        var key = Analyze(ProviderSuffix().Replace(title, "")).Key;
+        return key.Length > 0 && (key == Analyze(item.Title).Key || key == Analyze(item.OriginalTitle).Key);
+    }
+
+    internal static bool IsMovie(JsonElement anime)
+    {
+        var type = Text(anime, "type").ToLowerInvariant();
+        var label = Text(anime, "typeDescription");
+        var category = ProviderSuffix().Match(Text(anime, "animeTitle")).Groups["category"].Value;
+        return type is "movie" or "jpmovie" or "tmdbmovie"
+            || label is "电影" or "電影" or "剧场版" or "劇場版" || category is "电影" or "電影" or "剧场版" or "劇場版";
+    }
+
     public static MatchResult Choose(JsonElement root, TitleMetadata item, bool authoritativeTmdb)
     {
-        var names = new[] { item.Title, item.OriginalTitle }.Where(s => !string.IsNullOrWhiteSpace(s))
-            .Select(s => Analyze(s).Key).ToHashSet(StringComparer.Ordinal);
-        var candidates = new Dictionary<long,Candidate>();
-        var matches = new Dictionary<long,Candidate>();
         if (!root.TryGetProperty("animes", out var list) || list.ValueKind != JsonValueKind.Array)
             return new("unmatched", [], []);
+        var truncated = root.TryGetProperty("hasMore", out var more) && more.ValueKind == JsonValueKind.True;
+        return Choose(list.EnumerateArray().Select(a => new SourceWork(a)), item, authoritativeTmdb, truncated, false);
+    }
+
+    internal static MatchResult Choose(IEnumerable<SourceWork> works, TitleMetadata item, bool authoritativeTmdb, bool truncated, bool catalog, int? requestedEpisode = null)
+    {
+        var candidates = new Dictionary<long,Candidate>();
+        var requested = new List<Candidate>();
+        var matches = new Dictionary<long,Candidate>();
         var identities = new Dictionary<long,(string Key, string Platform)>();
-        foreach (var anime in list.EnumerateArray())
+        foreach (var work in works)
         {
+            var anime = work.Data;
             if (anime.ValueKind != JsonValueKind.Object) continue;
             string title = Text(anime, "animeTitle");
             var suffix = ProviderSuffix().Match(title);
             var candidate = Analyze(ProviderSuffix().Replace(title, ""));
-            string type = Text(anime, "type").ToLowerInvariant();
-            string category = Text(anime, "typeDescription");
-            var movieLabel = category is "电影" or "電影" or "剧场版" or "劇場版"
-                || suffix.Groups["category"].Value is "电影" or "電影" or "剧场版" or "劇場版";
-            bool movie = type is "movie" or "jpmovie" or "tmdbmovie" || movieLabel;
-            var isCorrectType = item.IsMovie ? movie : !movie;
-            bool sameWork = title.Length > 0 && (authoritativeTmdb || names.Contains(candidate.Key));
-            if ((item.IsMovie || item.Season is 1) && candidate.Year is int year && item.Year is int expected && year != expected)
+            var isCorrectType = item.IsMovie == IsMovie(anime);
+            bool sameWork = title.Length > 0 && (authoritativeTmdb || TitleMatches(title, item)
+                || catalog && anime.TryGetProperty("titles", out var aliases) && aliases.ValueKind == JsonValueKind.Array
+                    && aliases.EnumerateArray().Any(a => TitleMatches(Text(a, "title"), item)));
+            if ((item.IsMovie || item.Season is 1) && (candidate.Year ?? work.StartYear) is int year && item.Year is int expected && year != expected)
                 sameWork = false;
+            var seasons = new Dictionary<string, int>();
+            if (catalog && anime.TryGetProperty("seasons", out var seasonRows) && seasonRows.ValueKind == JsonValueKind.Array)
+                foreach (var s in seasonRows.EnumerateArray())
+                    if (Analyze(Text(s, "name")).Season is int index) seasons[Text(s, "id")] = index;
             if (!anime.TryGetProperty("episodes", out var eps) || eps.ValueKind != JsonValueKind.Array) continue;
             foreach (var ep in eps.EnumerateArray())
             {
                 if (ep.ValueKind != JsonValueKind.Object || !long.TryParse(Text(ep, "episodeId"), out var id) || id <= 0) continue;
                 var epTitle = Text(ep, "episodeTitle");
                 var row = new Candidate(id, title, epTitle);
-                candidates.TryAdd(id, row);
+                if (candidates.TryAdd(id, row) && requestedEpisode.HasValue
+                    && int.TryParse(Text(ep, "episodeNumber"), out var indexNumber) && indexNumber == requestedEpisode)
+                    requested.Add(row);
                 if (!sameWork || !isCorrectType || item.MultiEpisode) continue;
+                var rawNumber = Text(ep, "episodeNumber");
+                // Catalog entries use labels such as S1, C1 and 1.5 for extras.
+                if (catalog && rawNumber.Length > 0 && (!int.TryParse(rawNumber, NumberStyles.None, CultureInfo.InvariantCulture, out var n) || n < 1)) continue;
                 if (!item.IsMovie)
                 {
                     var season = candidate.Season ?? Analyze(epTitle).Season;
+                    var seasonId = Text(ep, "seasonId");
+                    if (catalog && seasonId.Length > 0)
+                    {
+                        if (!seasons.TryGetValue(seasonId, out var index)) continue;
+                        season = index;
+                    }
                     // TMDB's television ID covers every season. Never map e.g. S02E01
                     // to an unlabelled S01E01 or use an array index as an episode number.
                     if (item.Season is not > 0 || (season ?? 1) != item.Season || item.EpisodeNumber is not > 0) continue;
-                    if (!int.TryParse(Text(ep, "episodeNumber"), out var number))
+                    if (!int.TryParse(rawNumber, out var number))
                     {
                         var parsed = EpisodePattern().Match(epTitle);
                         if (!parsed.Success || !int.TryParse(parsed.Groups.Cast<Group>().Skip(1).First(g => g.Success).Value, out number)) continue;
@@ -111,12 +145,12 @@ internal static partial class SourceMatch
                 }
             }
         }
-        var truncated = root.TryGetProperty("hasMore", out var more) && more.ValueKind == JsonValueKind.True;
         var sameAcrossProviders = matches.Count > 1 && identities.Count == matches.Count
             && identities.Values.Select(i => i.Key).Distinct().Count() == 1
             && identities.Values.Select(i => i.Platform).Distinct().Count() == matches.Count;
         var status = matches.Count == 0 ? "unmatched" : !truncated && (matches.Count == 1 || sameAcrossProviders) ? "matched" : "ambiguous";
-        return new(status, status == "matched" ? matches.Values.Take(3).ToArray() : [], candidates.Values.Take(150).ToArray());
+        return new(status, status == "matched" ? matches.Values.Take(3).ToArray() : [],
+            requested.Concat(candidates.Values).DistinctBy(c => c.EpisodeId).Take(150).ToArray());
     }
 
     internal static string Text(JsonElement obj, string name) => obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(name, out var v)

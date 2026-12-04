@@ -17,6 +17,28 @@ Check(show with { Year = 2015 }, [correct], "unmatched");
 Check(show, [Work(show.OriginalTitle, "动漫", 33, "S01E01")], "matched", 33);
 Check(show with { EpisodeNumber = 2 }, [Work(show.Title, "动漫", 9, "第2话")], "matched", 9);
 Check(show with { IsMovie = true, Season = null, EpisodeNumber = null }, [correct], "unmatched");
+var catalogWork = JsonSerializer.SerializeToElement(new {
+    animeTitle = "星轨", type = "tvseries", titles = new[] { new { title = show.OriginalTitle } },
+    seasons = new[] { new { id = "opaque", name = "第2季" } },
+    episodes = new[] {
+        new { episodeId = 41, seasonId = "", episodeNumber = "1", episodeTitle = "开场" },
+        new { episodeId = 42, seasonId = "opaque", episodeNumber = "1", episodeTitle = "再会" },
+        new { episodeId = 43, seasonId = "unknown", episodeNumber = "1", episodeTitle = "正片" },
+        new { episodeId = 44, seasonId = "", episodeNumber = "S1", episodeTitle = "第1话 特典" },
+        new { episodeId = 45, seasonId = "", episodeNumber = "1.5", episodeTitle = "第1话 回顾" } }
+});
+var catalog = new SourceWork(catalogWork, 2022);
+void VerifyCatalog(TitleMetadata metadata, bool truncated, string status, params long[] ids)
+{
+    var match = SourceMatch.Choose([catalog], metadata, false, truncated, true);
+    if (match.Status != status || !match.Preferred.Select(c => c.EpisodeId).SequenceEqual(ids) || match.Candidates.Count != 5)
+        throw new Exception($"Unexpected catalog match for S{metadata.Season}: {match.Status}");
+}
+VerifyCatalog(show, false, "matched", 41);
+VerifyCatalog(show with { Season = 2 }, false, "matched", 42);
+VerifyCatalog(show with { Year = 2018 }, false, "unmatched");
+VerifyCatalog(show with { Season = 0 }, false, "unmatched");
+VerifyCatalog(show, true, "ambiguous");
 Console.WriteLine("Source matcher regression fixtures passed.");
 
 static object Work(string animeTitle, string typeDescription, int id, string episodeTitle) =>

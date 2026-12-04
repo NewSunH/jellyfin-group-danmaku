@@ -63,10 +63,10 @@ public sealed class SourceResolver : IDisposable
     private static bool ProviderFailure(Exception e, CancellationToken ct) => e is HttpRequestException or JsonException
         or IOException or XmlException or InvalidDataException || e is OperationCanceledException && !ct.IsCancellationRequested;
 
-    internal async Task<MatchResult> Candidates(TitleMetadata item, ProviderSettings provider, CancellationToken ct)
+    internal async Task<MatchResult> Candidates(TitleMetadata item, ProviderSettings provider, CancellationToken ct, bool manualLookup = false)
     {
         if (!Configured(provider)) return new("unconfigured", [], []);
-        try { return await Search(item, provider, ct).ConfigureAwait(false); }
+        try { return await Search(item, provider, ct, manualLookup).ConfigureAwait(false); }
         catch (Exception ex) when (ProviderFailure(ex, ct)) { return new("unavailable", [], []); }
     }
 
@@ -93,7 +93,7 @@ public sealed class SourceResolver : IDisposable
             }
             return new("manual", cid, $"哔哩哔哩 CID {cid}", comments);
         }
-        var provider = config.Provider;
+        var provider = config.Provider.ForItem(pinned.BaseUrl);
         if (!Configured(provider)) return new("unconfigured");
         if (pinned.EpisodeId is long manualId)
         {
@@ -133,33 +133,101 @@ public sealed class SourceResolver : IDisposable
         list.Add(new(p, m, id));
     }
 
-    private async Task<MatchResult> Search(TitleMetadata item, ProviderSettings provider, CancellationToken ct)
+    private async Task<MatchResult> Search(TitleMetadata item, ProviderSettings provider, CancellationToken ct, bool manualLookup = false)
     {
-        if (!item.IsMovie && item.EpisodeNumber is null) return new("unmatched", [], []);
-        var titles = new[] { item.Title, item.OriginalTitle }.Where(s => s.Length is >= 2 and <= 240).Distinct().ToArray();
+        if (!manualLookup && !item.IsMovie && item.EpisodeNumber is null) return new("unmatched", [], []);
+        var titles = new[] { item.Title, item.OriginalTitle }.Where(s => s.Length is >= 1 and <= 240).Distinct().ToArray();
         if (titles.Length == 0) return new("unmatched", [], []);
+        var root = provider.ApiRoot();
         var candidates = new Dictionary<long,Candidate>();
         async Task<MatchResult> Query(string title, bool useTmdb)
         {
             string q = "anime=" + Uri.EscapeDataString(title);
             if (useTmdb) q += $"&tmdbId={item.TmdbId}&tmdbIdType={(item.IsMovie ? 1 : 0)}";
             if (item.EpisodeNumber is > 0) q += "&episode=" + item.EpisodeNumber;
-            using var doc = await GetJson(new Uri(provider.ApiRoot(), "search/episodes?" + q), provider, false, ct).ConfigureAwait(false);
-            var match = SourceMatch.Choose(doc.RootElement, item, useTmdb && provider.Official);
-            foreach (var candidate in match.Candidates) candidates.TryAdd(candidate.EpisodeId, candidate);
-            return match;
+            using var doc = await GetJson(new Uri(root, "search/episodes?" + q), provider, false, ct).ConfigureAwait(false);
+            return SourceMatch.Choose(doc.RootElement, item, useTmdb && provider.Official);
         }
-        if (item.TmdbId is not null)
+        void Remember(MatchResult match)
         {
-            var byId = await Query(titles[0], true).ConfigureAwait(false);
-            if (byId.Status != "unmatched") return byId;
+            foreach (var candidate in match.Candidates) candidates.TryAdd(candidate.EpisodeId, candidate);
+        }
+        try
+        {
+            if (item.TmdbId is not null)
+            {
+                var byId = await Query(titles[0], true).ConfigureAwait(false);
+                if (byId.Status != "unmatched" || manualLookup && byId.Candidates.Count > 0) return byId;
+                Remember(byId);
+            }
+            foreach (var title in titles)
+            {
+                var named = await Query(title, false).ConfigureAwait(false);
+                if (named.Status != "unmatched" || manualLookup && named.Candidates.Count > 0) return named;
+                Remember(named);
+            }
+            return new("unmatched", [], candidates.Values.Take(150).ToArray());
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+        {
+            // Some v2 providers implement work search and details but omit the episode search route.
         }
         foreach (var title in titles)
         {
-            var named = await Query(title, false).ConfigureAwait(false);
-            if (named.Status != "unmatched") return named;
+            var named = await SearchCatalog(title, item, provider, ct, manualLookup).ConfigureAwait(false);
+            if (named.Status != "unmatched" || manualLookup && named.Candidates.Count > 0) return named;
+            Remember(named);
         }
         return new("unmatched", [], candidates.Values.Take(150).ToArray());
+    }
+
+    private async Task<MatchResult> SearchCatalog(string title, TitleMetadata item, ProviderSettings provider, CancellationToken ct, bool manualLookup)
+    {
+        const int detailLimit = 5;
+        var root = provider.ApiRoot();
+        var search = await CatalogJson(new Uri(root, "search/anime?keyword=" + Uri.EscapeDataString(title)), provider, ct).ConfigureAwait(false);
+        if (!search.TryGetProperty("animes", out var rows) || rows.ValueKind != JsonValueKind.Array)
+            throw new InvalidDataException("Missing work list");
+        var choices = rows.EnumerateArray().Where(r => r.ValueKind == JsonValueKind.Object && (manualLookup || SourceMatch.IsMovie(r) == item.IsMovie))
+            .Select(r => (Row: r, Id: CatalogId(r)))
+            .Where(x => x.Id.Length > 0).DistinctBy(x => x.Id)
+            .OrderByDescending(x => SourceMatch.TitleMatches(SourceMatch.Text(x.Row, "animeTitle"), item))
+            .ThenByDescending(x => SourceMatch.IsMovie(x.Row) == item.IsMovie)
+            .Take(detailLimit + 1).ToArray();
+        var truncated = choices.Length > detailLimit || search.TryGetProperty("hasMore", out var more) && more.ValueKind == JsonValueKind.True;
+        var works = new List<SourceWork>();
+        foreach (var (row, id) in choices.Take(detailLimit))
+        {
+            var result = await CatalogJson(new Uri(root, "bangumi/" + id), provider, ct).ConfigureAwait(false);
+            if (!result.TryGetProperty("bangumi", out var work) || work.ValueKind != JsonValueKind.Object
+                || !work.TryGetProperty("episodes", out var episodes) || episodes.ValueKind != JsonValueKind.Array
+                || CatalogId(work) is { Length: > 0 } returnedId && returnedId != id)
+                throw new InvalidDataException("Invalid work details");
+            var date = SourceMatch.Text(row, "startDate");
+            int? year = date.Length >= 4 && int.TryParse(date.AsSpan(0, 4), out var y) && y > 1 ? y : null;
+            works.Add(new(work, year));
+        }
+        return SourceMatch.Choose(works, item, false, truncated, true, manualLookup ? item.EpisodeNumber : null);
+    }
+
+    private static string CatalogId(JsonElement row)
+    {
+        var id = SourceMatch.Text(row, "bangumiId");
+        if (id.Length == 0) id = SourceMatch.Text(row, "animeId");
+        return id.Length is > 0 and <= 100 && id.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_') ? id : "";
+    }
+
+    private async Task<JsonElement> CatalogJson(Uri uri, ProviderSettings provider, CancellationToken ct)
+    {
+        var key = (uri, provider);
+        if (cache.TryGetValue(key, out JsonElement hit)) return hit;
+        using var doc = await GetJson(uri, provider, false, ct).ConfigureAwait(false);
+        var result = doc.RootElement.Clone();
+        return cache.Set(key, result, new MemoryCacheEntryOptions
+        {
+            Size = 512L + 4L * result.GetRawText().Length,
+            AbsoluteExpirationRelativeToNow = TimeSpan.FromMinutes(20)
+        });
     }
 
     private async Task<JsonDocument> GetJson(Uri uri, ProviderSettings p, bool cdn, CancellationToken ct)

@@ -20,7 +20,7 @@
         </form>
         <form data-section="provider" autocomplete="off">
             <h2>自动匹配服务</h2>
-            <p>使用 Jellyfin 中的片名、年份和季集信息匹配弹幕。服务地址可填写弹弹play或兼容服务的地址。</p>
+            <p>使用 Jellyfin 中的片名、年份和季集信息匹配弹幕。使用 152468 公共弹幕源时，服务地址填 https://danmaku-api.152468.xyz，App ID 和 App Secret 留空。</p>
             <div class="inputContainer"><label for="dm-provider">服务地址</label><input is="emby-input" type="url" id="dm-provider" placeholder="https://api.dandanplay.net"></div>
             <div class="inputContainer"><label for="dm-app-id">App ID（按服务要求填写）</label><input is="emby-input" id="dm-app-id"></div>
             <div class="inputContainer"><label for="dm-app-secret">App Secret</label><input is="emby-input" type="password" id="dm-app-secret" autocomplete="new-password"></div>
@@ -36,10 +36,15 @@
             <div class="selectContainer" data-episodes hidden><label for="dm-episode">集数</label><select is="emby-select" id="dm-episode"></select></div>
             <fieldset data-source-controls disabled>
                 <legend>指定来源</legend>
-                <div class="selectContainer"><label for="dm-kind">来源类型</label><select is="emby-select" id="dm-kind"><option value="dandanplay">已配置服务的节目编号</option><option value="bilibili">哔哩哔哩 CID</option></select></div>
-                <div class="inputContainer"><label for="dm-source-id">节目编号或 CID</label><input is="emby-input" type="text" inputmode="numeric" id="dm-source-id" pattern="[0-9]+"></div>
-                <button is="emby-button" class="raised" type="button" data-action="candidates">查找候选弹幕</button>
+                <div class="selectContainer"><label for="dm-kind">弹幕源</label><select is="emby-select" id="dm-kind"><option value="dandanplay">全站配置的服务</option><option value="custom">为本条目指定其他服务</option><option value="bilibili">哔哩哔哩 CID</option></select></div>
+                <div class="inputContainer" data-custom-provider hidden><label for="dm-override-url">本条目的弹幕服务地址</label><input is="emby-input" type="url" id="dm-override-url" placeholder="https://danmaku-api.152468.xyz" autocomplete="off"></div>
+                <div data-lookup>
+                    <div class="inputContainer"><label for="dm-lookup-title">弹幕库片名（选填）</label><input is="emby-input" id="dm-lookup-title" maxlength="240" placeholder="留空使用媒体库片名"></div>
+                    <div class="inputContainer"><label for="dm-lookup-episode">弹幕库集号（选填）</label><input is="emby-input" type="number" min="1" max="2147483647" id="dm-lookup-episode"></div>
+                    <button is="emby-button" class="raised" type="button" data-action="candidates">查找候选弹幕</button>
+                </div>
                 <select is="emby-select" id="dm-candidates" aria-label="弹幕候选" hidden></select>
+                <div class="inputContainer"><label for="dm-source-id">节目编号或 CID</label><input is="emby-input" type="text" inputmode="numeric" id="dm-source-id" pattern="[0-9]+"></div>
                 <p><button is="emby-button" type="submit" class="raised button-submit">保存指定来源</button>
                    <button is="emby-button" class="raised" type="button" data-action="clear">恢复自动匹配</button></p>
             </fieldset>

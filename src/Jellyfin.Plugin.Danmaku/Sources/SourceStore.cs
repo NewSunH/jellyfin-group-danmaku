@@ -19,6 +19,12 @@ public sealed class SourceRegistration : IPluginServiceRegistrator
 // read this setting. The official application secret never leaves this store.
 public sealed record ProviderSettings(string BaseUrl = "", string AppId = "", string AppSecret = "")
 {
+    internal static bool ValidAddress(string address) => address.Length <= 2048 && Uri.TryCreate(address, UriKind.Absolute, out var uri)
+        && uri.Scheme is "http" or "https" && uri.Host.Length > 0 && uri.Query.Length == 0
+        && uri.Fragment.Length == 0 && uri.UserInfo.Length == 0 && !address.Any(c => char.IsWhiteSpace(c) || char.IsControl(c));
+
+    internal ProviderSettings ForItem(string? address) => string.IsNullOrEmpty(address) || address == BaseUrl ? this : new(address);
+
     internal bool Official => Uri.TryCreate(BaseUrl, UriKind.Absolute, out var url)
         && url.Scheme == "https" && url.IsDefaultPort && url.Host.Equals("api.dandanplay.net", StringComparison.OrdinalIgnoreCase);
 
@@ -30,10 +36,12 @@ public sealed record ProviderSettings(string BaseUrl = "", string AppId = "", st
     }
 }
 
-public sealed record SourceOverride(long? EpisodeId = null, string Kind = "dandanplay")
+public sealed record SourceOverride(long? EpisodeId = null, string Kind = "dandanplay", string? BaseUrl = null)
 {
-    internal bool IsValid() => (EpisodeId is null or (> 0 and <= 9007199254740991L)) && Kind is "dandanplay" or "bilibili";
+    internal bool IsValid(bool admin = false) => (EpisodeId is null or (> 0 and <= 9007199254740991L)) && Kind is "dandanplay" or "bilibili"
+        && (string.IsNullOrEmpty(BaseUrl) || admin && Kind == "dandanplay" && EpisodeId.HasValue && ProviderSettings.ValidAddress(BaseUrl));
 }
+public sealed record SourceLookup(string? BaseUrl, string? Title, int? EpisodeNumber);
 public sealed record SourceSnapshot(ProviderSettings Provider, SourceOverride Override, long Revision, string Binding = "auto");
 public sealed record ProviderUpdate(string BaseUrl, string? AppId, string? AppSecret);
 internal sealed record SourceFile(ProviderSettings Provider, Dictionary<Guid, SourceOverride> Overrides);
@@ -91,9 +99,7 @@ public sealed class SourceStore(IApplicationPaths paths, DanmakuUserPreferences 
         var appId = (update.AppId ?? "").Trim();
         if (address.Length > 2048 || appId.Length > 200 || update.AppSecret?.Length > 1024
             || appId.Any(char.IsControl) || update.AppSecret?.Any(char.IsControl) == true) return false;
-        if (address.Length != 0 && (!Uri.TryCreate(address, UriKind.Absolute, out var uri)
-            || uri.Scheme is not ("http" or "https") || uri.Host.Length == 0 || uri.Query.Length != 0
-            || uri.Fragment.Length != 0 || uri.UserInfo.Length != 0 || address.Any(char.IsWhiteSpace))) return false;
+        if (address.Length != 0 && !ProviderSettings.ValidAddress(address)) return false;
         lock (gate)
         {
             var old = Current;

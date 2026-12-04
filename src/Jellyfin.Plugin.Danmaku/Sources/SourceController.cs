@@ -54,7 +54,7 @@ public sealed class SourceController(SourceStore store, SourceResolver resolver,
     {
         if (VisibleItem(itemId, out _) is null) return NotFound();
         var value = store.Read(itemId).Override;
-        return Ok(new { episodeId = value.EpisodeId, kind = value.Kind });
+        return Ok(new { episodeId = value.EpisodeId, kind = value.Kind, baseUrl = value.BaseUrl });
     }
 
     [HttpPut("Items/{itemId:guid}/Override")]
@@ -62,7 +62,7 @@ public sealed class SourceController(SourceStore store, SourceResolver resolver,
     public IActionResult SetOverride(Guid itemId, [FromBody] SourceOverride value)
     {
         if (VisibleItem(itemId, out _) is null) return NotFound();
-        if (!value.IsValid())
+        if (!value.IsValid(admin: true))
             return BadRequest("源类型或编号无效。");
         store.UpdateOverride(itemId, value);
         return NoContent();
@@ -91,6 +91,26 @@ public sealed class SourceController(SourceStore store, SourceResolver resolver,
         if (VisibleItem(itemId, out _) is not { } item) return NotFound();
         if (settings.Mode != "all") return Ok(new { status = "disabled", candidates = Array.Empty<Candidate>() });
         var match = await resolver.Candidates(Metadata(item), store.Read(itemId).Provider, ct).ConfigureAwait(false);
+        return Ok(new { status = match.Status, candidates = match.Candidates });
+    }
+
+    [HttpPost("Items/{itemId:guid}/Candidates")]
+    [Authorize(Policy = Policies.RequiresElevation)]
+    public async Task<IActionResult> FindCandidates(Guid itemId, [FromBody] SourceLookup lookup, CancellationToken ct)
+    {
+        if (VisibleItem(itemId, out _) is not { } item) return NotFound();
+        var address = lookup.BaseUrl?.Trim().TrimEnd('/');
+        var title = lookup.Title?.Trim();
+        if (!string.IsNullOrEmpty(address) && !ProviderSettings.ValidAddress(address) || title?.Length > 240 || lookup.EpisodeNumber is <= 0)
+            return BadRequest("请检查弹幕服务地址、片名或集号。");
+        if (settings.Mode != "all") return Ok(new { status = "disabled", candidates = Array.Empty<Candidate>() });
+        var metadata = Metadata(item);
+        if (!string.IsNullOrEmpty(title))
+            metadata = metadata with { Title = title, OriginalTitle = "", TmdbId = null, EpisodeNumber = lookup.EpisodeNumber };
+        else if (lookup.EpisodeNumber.HasValue)
+            metadata = metadata with { EpisodeNumber = lookup.EpisodeNumber };
+        var provider = store.Read(itemId).Provider.ForItem(address);
+        var match = await resolver.Candidates(metadata, provider, ct, manualLookup: true).ConfigureAwait(false);
         return Ok(new { status = match.Status, candidates = match.Candidates });
     }
 
