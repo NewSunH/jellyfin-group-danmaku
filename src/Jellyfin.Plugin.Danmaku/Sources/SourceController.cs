@@ -73,7 +73,7 @@ public sealed class SourceController(SourceStore store, SourceResolver resolver,
     {
         if (VisibleItem(itemId, out var userId) is null) return NotFound();
         var source = store.ReadForUser(itemId, userId);
-        return Ok(new { locked = source.Binding == "admin", kind = source.Override.Kind, episodeId = source.Override.EpisodeId });
+        return Ok(new { locked = source.Binding == "admin", kind = source.Override.Kind, episodeId = source.Override.EpisodeId, bindingTag = source.BindingTag });
     }
 
     [HttpPut("Items/{itemId:guid}/Preference")]
@@ -123,6 +123,6 @@ public sealed class SourceController(SourceStore store, SourceResolver resolver,
         var source = store.ReadForUser(itemId, userId);
         var result = await resolver.Comments(itemId, Metadata(item), source, ct, chConvert).ConfigureAwait(false);
         if (settings.Mode != "all") return Ok(new CommentsResult("disabled"));
-        return Ok(result with { Binding = source.Binding, Status = result.Status == "manual" && source.Binding == "personal" ? "personal" : result.Status });
+        return Ok(result with { Binding = source.Binding, BindingTag = source.BindingTag, Status = result.Status == "manual" && source.Binding == "personal" ? "personal" : result.Status });
     }
 }

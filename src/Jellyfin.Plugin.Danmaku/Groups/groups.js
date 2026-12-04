@@ -220,6 +220,7 @@
     }
     function endPlayback() {
         clearTimeout(state?.policyRetry);
+        clearTimeout(state?.sourceRetry);
         state?.preferenceRead?.abort();
         state?.lifetime.abort();
         state?.groupRequest?.abort();
@@ -291,6 +292,7 @@
                 applyMode(ctx,true);
             }
             if (next!=='off') readGroupPreference(ctx);
+            if (displayMode(ctx)==='all' && ctx.bindingTag) checkSourceBinding(ctx);
         } catch (error) {
             if (active(ctx)) {
                 if (ctx.policy !== undefined) {
@@ -334,9 +336,9 @@
         refresh();
         updatePanel();
     }
-    async function loadSource(ctx) {
+    async function loadSource(ctx, retry=false) {
         const operation = ctx.sourceRequest = new AbortController();
-        ctx.sourceState='loading';
+        if (!retry) ctx.sourceState='loading';
         try {
             const data = await request('Danmaku/Sources/Items/'+ctx.item+'/Comments', {
                 params:{chConvert:ctx.prefs.chConvert}, signal:operation.signal
@@ -357,11 +359,22 @@
                 } catch { /* Missing sidecar or optional XML plug-in. */ }
             }
             if (!active(ctx) || operation.signal.aborted) return;
+            if (!retry && data.retryAfterSeconds > 0) {
+                ctx.sourceRetry = setTimeout(() => {
+                    if (active(ctx) && !operation.signal.aborted && displayMode(ctx)==='all') loadSource(ctx,true);
+                }, (data.retryAfterSeconds + 1) * 1000);
+            }
+            if (retry && status==='unavailable' && ctx.external.length && ctx.bindingTag===data.bindingTag) return;
+            if (retry) overlay.clear();
             ctx.external = comments;
             ctx.sourceState = status;
+            ctx.bindingTag = data.bindingTag;
             ctx.sourceTitle = String(data.sourceTitle || '');
-        } catch {
+        } catch (error) {
             if (!active(ctx) || operation.signal.aborted) return;
+            if (retry && ctx.external.length && !denied(error.status)) return;
+            ctx.external = [];
+            overlay.clear();
             ctx.sourceState='unavailable';
         }
         externalVideo = undefined;
@@ -369,11 +382,26 @@
         updatePanel();
     }
     function clearSource(ctx) {
+        clearTimeout(ctx.sourceRetry);
         ctx.sourceRequest?.abort();
         ctx.sourceRequest=undefined;
         ctx.external=[];
         ctx.sourceState='';
         ctx.sourceTitle='';
+        ctx.bindingTag=undefined;
+    }
+    async function checkSourceBinding(ctx) {
+        const operation=ctx.sourceRequest;
+        if (!operation || ctx.checkingBinding || ctx.sourceSave) return;
+        ctx.checkingBinding=true;
+        try {
+            const saved=await request('Danmaku/Sources/Items/'+ctx.item+'/Preference',{signal:operation.signal});
+            if (active(ctx) && ctx.sourceRequest===operation && !ctx.sourceSave && saved.bindingTag!==ctx.bindingTag) {
+                reloadSource(ctx);
+                panel?.querySelector('.dmk-source-choice[open]')?.dispatchEvent(new Event('toggle'));
+            }
+        } catch { /* The next playback progress check retries. */ }
+        finally { ctx.checkingBinding=false; }
     }
     function reloadSource(ctx) {
         clearSource(ctx);

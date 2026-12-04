@@ -13,7 +13,7 @@ class Provider(BaseHTTPRequestHandler):
         if self.headers.get("Authorization") or self.headers.get("X-AppId"):
             self.send_error(403)
             return
-        if parts[:1] not in (["normal"], ["ambiguous"], ["fallback"], ["empty"], ["catalog"], ["limited"]) or parts[1:4] != ["fixture", "api", "v2"]:
+        if parts[:1] not in (["normal"], ["ambiguous"], ["fallback"], ["empty"], ["catalog"], ["limited"], ["aliases"]) or parts[1:4] != ["fixture", "api", "v2"]:
             self.send_error(404)
             return
         if parts[4:] == ["search", "episodes"]:
@@ -21,7 +21,7 @@ class Provider(BaseHTTPRequestHandler):
                 self.send_error(404 if parts[0] == "catalog" else 429)
                 return
             title = parse_qs(url.query).get("anime", [""])[0]
-            if not title.startswith("Danmaku CI"):
+            if not title.startswith("Danmaku CI") and not (parts[0] == "aliases" and title == "星轨"):
                 self.send_error(400)
                 return
             def hit(number, source="bilibili"):
@@ -32,6 +32,10 @@ class Provider(BaseHTTPRequestHandler):
                 rows.append(hit(121))
             elif parts[0] in ("fallback", "empty"):
                 rows.append(hit(121, "bahamut"))
+            elif parts[0] == "aliases" and title == "星轨":
+                other = hit(121, "bahamut")
+                other["animeTitle"] = "星轨 (2025)【电影】from bahamut"
+                rows.append(other)
             result = {"success": True, "animes": rows}
         elif parts[4:] == ["search", "anime"] and parts[0] in ("catalog", "limited"):
             keyword = parse_qs(url.query).get("keyword", [""])[0]
@@ -67,6 +71,15 @@ class Provider(BaseHTTPRequestHandler):
                                    {"p": "-1,1,16777215,user", "m": "Invalid time is discarded", "cid": 46}]}
             if parts[0] == "empty" or (parts[0] == "fallback" and parts[5] == "120"):
                 result = {"comments": []}
+            if parts[0] == "aliases":
+                if conversion == "1" and parts[5] == "120":
+                    self.send_error(503)
+                    return
+                if conversion == "2" and parts[5] == "120":
+                    result = {"comments": []}
+                else:
+                    time = "0.25" if parts[5] == "120" else "0.250"
+                    result["comments"].append({"p": time + ",1,16777215,sender", "m": "Shared copy", "cid": parts[5]})
         else:
             self.send_error(404)
             return

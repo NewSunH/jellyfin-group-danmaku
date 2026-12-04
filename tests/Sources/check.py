@@ -123,4 +123,23 @@ def check_sources(admin, sender, outsider, restricted, second_device, item, epis
     assert sender.call("GET", read)["comments"][0]["m"] == "Public source 120"
     admin.call("PUT", first + "/Override", clear, expected=204)
     assert sender.call("GET", first + "/Comments")["binding"] == "auto"
+    # The localized name returns only one platform. The original title returns both, with an overlapping comment.
+    movie = admin.call("GET", "/Items/" + item)
+    movie["OriginalTitle"] = "星轨"
+    admin.call("POST", "/Items/" + item, movie, expected=204)
+    configure("aliases")
+    combined = sender.call("GET", read)
+    assert [s["episodeId"] for s in combined["sources"]] == [120, 121] and combined["retryAfterSeconds"] == 0
+    assert [c["m"] for c in combined["comments"]] == ["Shared copy", "Public source 120", "Public source 121"]
+    for convert in (1, 2):
+        partial = sender.call("GET", read + f"?chConvert={convert}")
+        assert partial["status"] == "matched" and [s["episodeId"] for s in partial["sources"]] == [121]
+        assert 0 < partial["retryAfterSeconds"] <= 60
+    admin.call("PUT", override, selected, expected=204)
+    for viewer in (sender, outsider):
+        locked = viewer.call("GET", read)
+        assert locked["binding"] == "admin" and locked["episodeId"] == 121
+        assert "Public source 120" not in [c["m"] for c in locked["comments"]]
+    admin.call("PUT", override, clear, expected=204)
+    assert len(outsider.call("GET", read)["sources"]) == 2
     print("Verified automatic, personal and locked sources, account and episode isolation, and provider settings.")

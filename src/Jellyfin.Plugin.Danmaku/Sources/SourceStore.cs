@@ -38,11 +38,16 @@ public sealed record ProviderSettings(string BaseUrl = "", string AppId = "", st
 
 public sealed record SourceOverride(long? EpisodeId = null, string Kind = "dandanplay", string? BaseUrl = null)
 {
+    public Guid? RuleId { get; init; }
     internal bool IsValid(bool admin = false) => (EpisodeId is null or (> 0 and <= 9007199254740991L)) && Kind is "dandanplay" or "bilibili"
         && (string.IsNullOrEmpty(BaseUrl) || admin && Kind == "dandanplay" && EpisodeId.HasValue && ProviderSettings.ValidAddress(BaseUrl));
 }
 public sealed record SourceLookup(string? BaseUrl, string? Title, int? EpisodeNumber);
-public sealed record SourceSnapshot(ProviderSettings Provider, SourceOverride Override, long Revision, string Binding = "auto");
+public sealed record SourceSnapshot(ProviderSettings Provider, SourceOverride Override, long Revision, string Binding = "auto")
+{
+    internal string BindingTag => Binding == "admin" && Override.RuleId is Guid rule ? rule.ToString("N")
+        : $"{Binding}/{Override.Kind}/{Override.EpisodeId}";
+}
 public sealed record ProviderUpdate(string BaseUrl, string? AppId, string? AppSecret);
 internal sealed record SourceFile(ProviderSettings Provider, Dictionary<Guid, SourceOverride> Overrides);
 
@@ -117,7 +122,7 @@ public sealed class SourceStore(IApplicationPaths paths, DanmakuUserPreferences 
         {
             var old = Current;
             var mappings = new Dictionary<Guid, SourceOverride>(old.Overrides);
-            if (value.EpisodeId.HasValue) mappings[item] = value;
+            if (value.EpisodeId.HasValue) mappings[item] = value with { RuleId = Guid.NewGuid() };
             else mappings.Remove(item);
             Save(old with { Overrides = mappings });
         }

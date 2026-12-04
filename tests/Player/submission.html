@@ -49,6 +49,13 @@ const posts = [], peer = {id:'peer', text:'Legacy peer', positionMs:22000, isMin
 let serverRows = [peer], nextRead, groupReads = 0, siteMode = 'internal', failPolicyOnce = false;
 let groupEnabled=true, failSave=false, locked=false, sourceChoice=null, forceConflict=false, xmlReads=0;
 let nextAccountRead, nextExternalRead, delayedSourceWrite;
+let retrySource, askForRetry=false;
+const nativeTimeout=window.setTimeout.bind(window);
+window.setTimeout=(callback,ms,...args)=>{
+    if (ms===61000) {retrySource=callback;return 0;}
+    return nativeTimeout(callback,ms,...args);
+};
+const bindingTag=()=>locked?'admin-rule':sourceChoice?'personal-'+sourceChoice.episodeId:'auto';
 const sourceWrites=[];
 function deferred() {
     let resolve, reject;
@@ -89,13 +96,14 @@ window.fetch = (input, options = {}) => {
                 sourceChoice=body.episodeId ? body : null;
                 return Promise.resolve(new Response(null,{status:204}));
             }
-            return Promise.resolve(Response.json(locked ? {locked,kind:'bilibili',episodeId:123} :
-                {locked,kind:'dandanplay',episodeId:null,...sourceChoice}));
+            return Promise.resolve(Response.json(locked ? {locked,kind:'bilibili',episodeId:123,bindingTag:bindingTag()} :
+                {locked,kind:'dandanplay',episodeId:null,...sourceChoice,bindingTag:bindingTag()}));
         }
         if (path.endsWith('/Comments')) {
             if (nextExternalRead) {const read=nextExternalRead;nextExternalRead=undefined;return read.promise;}
             return Promise.resolve(Response.json({binding:locked?'admin':sourceChoice?'personal':'auto',
-                status:'empty',comments:[]}));
+                bindingTag:bindingTag(),status:locked?'manual':'empty',sourceTitle:locked?'Corrected episode':'',
+                retryAfterSeconds:askForRetry?60:0,comments:[]}));
         }
     }
     if (path.endsWith('/raw')) {
@@ -251,12 +259,25 @@ async function checkSourceChoice() {
     const dialog=openComposer().closest('dialog'), choice=dialog.querySelector('.dmk-source-choice');
     const fields=choice.querySelector('fieldset'), id=choice.querySelector('.dmk-episode-id'), kind=choice.querySelector('.dmk-kind');
     check(choice.hidden,'external binding editor shown in internal mode');
+    askForRetry=true;
     siteMode='all';
     window.dispatchEvent(new Event('danmaku-settings-changed'));
     const all=dialog.querySelector('button[data-mode=all]');
     await until(()=>!all.hidden,'external display mode missing');
     all.click();
     await until(()=>!choice.hidden && xmlReads>0,'automatic binding did not try the XML fallback');
+    await until(()=>typeof retrySource==='function','temporary empty source did not schedule a retry');
+    const retry=retrySource;retrySource=null;
+    const firstReads=xmlReads;
+    retry();
+    await until(()=>xmlReads>firstReads,'scheduled retry did not read the source again');
+    check(!retrySource,'automatic retry was scheduled repeatedly');
+    askForRetry=false;
+    locked=true;clock+=31000;await report(true);
+    await until(()=>dialog.querySelector('.dmk-source').textContent.includes('Corrected episode'),'active viewer missed administrator correction');
+    const lockedReads=xmlReads;
+    locked=false;clock+=31000;await report(true);
+    await until(()=>xmlReads>lockedReads,'clearing the shared rule did not restore automatic playback');
     const baseline=xmlReads;
     choice.open=true;
     await until(()=>!fields.disabled,'per-item source was not loaded');

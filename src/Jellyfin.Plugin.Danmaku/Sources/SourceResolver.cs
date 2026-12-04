@@ -19,6 +19,9 @@ public sealed record CommentsResult([property:JsonPropertyName("status")] string
 {
     [JsonPropertyName("comments")] public IReadOnlyList<SourceComment> Comments => Rows ?? [];
     [JsonPropertyName("binding")] public string Binding { get; init; } = "auto";
+    [JsonPropertyName("bindingTag")] public string BindingTag { get; init; } = "";
+    [JsonPropertyName("sources")] public IReadOnlyList<Candidate> Sources { get; init; } = [];
+    [JsonPropertyName("retryAfterSeconds")] public int RetryAfterSeconds { get; init; }
 }
 
 public sealed class SourceResolver : IDisposable
@@ -46,14 +49,16 @@ public sealed class SourceResolver : IDisposable
             if (cache.TryGetValue(key, out hit)) return hit!;
             CommentsResult result;
             try { result = await Resolve(item, config, ct, chConvert).ConfigureAwait(false); }
-            catch (Exception ex) when (ProviderFailure(ex, ct)) { result = new("unavailable"); }
-            var lifetime = result.Status switch
+            catch (Exception ex) when (ProviderFailure(ex, ct)) { result = new("unavailable") { RetryAfterSeconds = 60 }; }
+            if (result.Status == "manual" && result.Comments.Count == 0)
+                result = result with { RetryAfterSeconds = 60 };
+            var lifetime = result.RetryAfterSeconds > 0 ? TimeSpan.FromSeconds(result.RetryAfterSeconds) : result.Status switch
             {
                 "matched" or "manual" => TimeSpan.FromHours(2),
                 "unavailable" => TimeSpan.FromMinutes(1),
                 _ => TimeSpan.FromMinutes(10)
             };
-            long size = 700 + result.Comments.Sum(c => 128L + (c.Message.Length + c.Parameters.Length + c.Id.Length) * 2L);
+            long size = CommentSize(result.Comments);
             cache.Set(key, result, new MemoryCacheEntryOptions { Size = size, AbsoluteExpirationRelativeToNow = lifetime });
             return result;
         }
@@ -101,14 +106,60 @@ public sealed class SourceResolver : IDisposable
             return new("manual", manualId, $"弹幕库 #{manualId}", comments);
         }
         var match = await Search(item, provider, ct).ConfigureAwait(false);
-        if (match.Preferred.Count == 0) return new(match.Status);
+        if (match.Preferred.Count == 0) return new(match.Status) { RetryAfterSeconds = match.Incomplete ? 60 : 0 };
+        var streams = new List<(Candidate Source, List<SourceComment> Rows)>();
+        bool failed = false;
         foreach (var candidate in match.Preferred)
         {
-            var comments = await FetchComments(provider, candidate.EpisodeId, chConvert, ct).ConfigureAwait(false);
-            if (comments.Count != 0)
-                return new("matched", candidate.EpisodeId, $"{candidate.Title} · {candidate.EpisodeTitle}", comments);
+            try
+            {
+                var key = (provider, config.Revision, candidate.EpisodeId, chConvert);
+                if (!cache.TryGetValue(key, out List<SourceComment>? comments) || comments is null)
+                {
+                    comments = await FetchComments(provider, candidate.EpisodeId, chConvert, ct).ConfigureAwait(false);
+                    if (comments.Count > 0 && match.Preferred.Count > 1)
+                        cache.Set(key, comments, new MemoryCacheEntryOptions { Size = CommentSize(comments), AbsoluteExpirationRelativeToNow = TimeSpan.FromHours(2) });
+                }
+                if (comments.Count > 0) streams.Add((candidate, comments));
+            }
+            catch (Exception ex) when (ProviderFailure(ex, ct)) { failed = true; }
         }
-        return new("empty", match.Preferred[0].EpisodeId, match.Preferred[0].Title);
+        if (streams.Count == 0)
+            return new(failed ? "unavailable" : "empty", match.Preferred[0].EpisodeId, match.Preferred[0].Title) { RetryAfterSeconds = 60 };
+        var first = streams[0].Source;
+        var title = streams.Count == 1 ? $"{first.Title} · {first.EpisodeTitle}"
+            : $"{item.Title} · {string.Join(" + ", streams.Select(s => SourceMatch.Platform(s.Source)))}";
+        return new("matched", first.EpisodeId, title, streams.Count == 1 ? streams[0].Rows : MergeComments(streams))
+        {
+            Sources = streams.Select(s => s.Source).ToArray(),
+            RetryAfterSeconds = match.Incomplete || streams.Count < match.Preferred.Count ? 60 : 0
+        };
+    }
+
+    private static long CommentSize(IReadOnlyList<SourceComment> rows) =>
+        700 + rows.Sum(c => 128L + (c.Message.Length + c.Parameters.Length + c.Id.Length) * 2L);
+
+    private static List<SourceComment> MergeComments(List<(Candidate Source, List<SourceComment> Rows)> streams)
+    {
+        var firstSource = new Dictionary<(double Time, int Mode, int Color, string Sender, string Text), long>();
+        var merged = new List<(double Time, SourceComment Comment)>();
+        foreach (var (source, rows) in streams)
+        {
+            foreach (var row in rows)
+            {
+                // AddComment validated these fields. Comment IDs belong to the upstream platform.
+                var p = row.Parameters.Split(',', 4);
+                var time = double.Parse(p[0], NumberStyles.Float, CultureInfo.InvariantCulture);
+                var key = (time, int.Parse(p[1]), int.Parse(p[2]), p.Length == 4 ? p[3] : "", row.Message);
+                if (firstSource.TryGetValue(key, out var owner) && owner != source.EpisodeId) continue;
+                firstSource[key] = source.EpisodeId;
+                merged.Add((time, row));
+            }
+        }
+        var ordered = merged.OrderBy(r => r.Time).Select(r => r.Comment).ToList();
+        if (ordered.Count <= 40000) return ordered;
+        // Sample across the whole episode when the combined stream exceeds the player budget.
+        return Enumerable.Range(0, 40000).Select(i => ordered[(int)((long)i * (ordered.Count - 1) / 39999)]).ToList();
     }
 
     private async Task<List<SourceComment>> FetchComments(ProviderSettings provider, long episodeId, int chConvert, CancellationToken ct)
@@ -136,52 +187,56 @@ public sealed class SourceResolver : IDisposable
     private async Task<MatchResult> Search(TitleMetadata item, ProviderSettings provider, CancellationToken ct, bool manualLookup = false)
     {
         if (!manualLookup && !item.IsMovie && item.EpisodeNumber is null) return new("unmatched", [], []);
-        var titles = new[] { item.Title, item.OriginalTitle }.Where(s => s.Length is >= 1 and <= 240).Distinct().ToArray();
+        var titles = new[] { item.Title.Trim(), item.OriginalTitle.Trim() }
+            .Where(s => s.Length is >= 1 and <= 240).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         if (titles.Length == 0) return new("unmatched", [], []);
-        var root = provider.ApiRoot();
-        var candidates = new Dictionary<long,Candidate>();
-        async Task<MatchResult> Query(string title, bool useTmdb)
-        {
-            string q = "anime=" + Uri.EscapeDataString(title);
-            if (useTmdb) q += $"&tmdbId={item.TmdbId}&tmdbIdType={(item.IsMovie ? 1 : 0)}";
-            if (item.EpisodeNumber is > 0) q += "&episode=" + item.EpisodeNumber;
-            using var doc = await GetJson(new Uri(root, "search/episodes?" + q), provider, false, ct).ConfigureAwait(false);
-            return SourceMatch.Choose(doc.RootElement, item, useTmdb && provider.Official);
-        }
-        void Remember(MatchResult match)
-        {
-            foreach (var candidate in match.Candidates) candidates.TryAdd(candidate.EpisodeId, candidate);
-        }
-        try
-        {
-            if (item.TmdbId is not null)
-            {
-                var byId = await Query(titles[0], true).ConfigureAwait(false);
-                if (byId.Status != "unmatched" || manualLookup && byId.Candidates.Count > 0) return byId;
-                Remember(byId);
-            }
-            foreach (var title in titles)
-            {
-                var named = await Query(title, false).ConfigureAwait(false);
-                if (named.Status != "unmatched" || manualLookup && named.Candidates.Count > 0) return named;
-                Remember(named);
-            }
-            return new("unmatched", [], candidates.Values.Take(150).ToArray());
-        }
-        catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
-        {
-            // Some v2 providers implement work search and details but omit the episode search route.
-        }
+        var pages = new List<SourcePage>();
+        bool catalog = false, incomplete = false;
         foreach (var title in titles)
         {
-            var named = await SearchCatalog(title, item, provider, ct, manualLookup).ConfigureAwait(false);
-            if (named.Status != "unmatched" || manualLookup && named.Candidates.Count > 0) return named;
-            Remember(named);
+            try
+            {
+                if (!catalog)
+                {
+                    try
+                    {
+                        bool byId = title == titles[0] && item.TmdbId is not null;
+                        var page = await EpisodeSearch(title, item, provider, byId, ct).ConfigureAwait(false);
+                        pages.Add(page);
+                        if (byId && SourceMatch.Choose(page.Works, item, page.Truncated).Status == "unmatched")
+                            pages.Add(await EpisodeSearch(title, item, provider, false, ct).ConfigureAwait(false));
+                        continue;
+                    }
+                    catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+                    {
+                        // A v2 provider may expose only work search and details.
+                        catalog = true;
+                    }
+                }
+                pages.Add(await SearchCatalog(title, item, provider, ct, manualLookup).ConfigureAwait(false));
+            }
+            catch (Exception ex) when (ProviderFailure(ex, ct))
+            {
+                incomplete = true;
+                if (ex is HttpRequestException { StatusCode: HttpStatusCode.TooManyRequests or HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden }) break;
+            }
         }
-        return new("unmatched", [], candidates.Values.Take(150).ToArray());
+        if (pages.Count == 0) return new("unavailable", [], [], true);
+        var result = SourceMatch.Choose(pages.SelectMany(p => p.Works), item, pages.Any(p => p.Truncated), manualLookup ? item.EpisodeNumber : null);
+        if (incomplete && result.Status == "unmatched") return result with { Status = "unavailable", Incomplete = true };
+        return result with { Incomplete = incomplete };
     }
 
-    private async Task<MatchResult> SearchCatalog(string title, TitleMetadata item, ProviderSettings provider, CancellationToken ct, bool manualLookup)
+    private async Task<SourcePage> EpisodeSearch(string title, TitleMetadata item, ProviderSettings provider, bool useTmdb, CancellationToken ct)
+    {
+        string q = "anime=" + Uri.EscapeDataString(title);
+        if (useTmdb) q += $"&tmdbId={item.TmdbId}&tmdbIdType={(item.IsMovie ? 1 : 0)}";
+        if (item.EpisodeNumber is > 0) q += "&episode=" + item.EpisodeNumber;
+        using var doc = await GetJson(new Uri(provider.ApiRoot(), "search/episodes?" + q), provider, false, ct).ConfigureAwait(false);
+        return SourceMatch.EpisodePage(doc.RootElement, useTmdb && provider.Official);
+    }
+
+    private async Task<SourcePage> SearchCatalog(string title, TitleMetadata item, ProviderSettings provider, CancellationToken ct, bool manualLookup)
     {
         const int detailLimit = 5;
         var root = provider.ApiRoot();
@@ -205,9 +260,9 @@ public sealed class SourceResolver : IDisposable
                 throw new InvalidDataException("Invalid work details");
             var date = SourceMatch.Text(row, "startDate");
             int? year = date.Length >= 4 && int.TryParse(date.AsSpan(0, 4), out var y) && y > 1 ? y : null;
-            works.Add(new(work, year));
+            works.Add(new(work, year, Catalog: true));
         }
-        return SourceMatch.Choose(works, item, false, truncated, true, manualLookup ? item.EpisodeNumber : null);
+        return new(works, truncated);
     }
 
     private static string CatalogId(JsonElement row)

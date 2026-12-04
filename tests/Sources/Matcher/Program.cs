@@ -6,6 +6,10 @@ var movie = Work("星轨乐队（上）(2025)【电影】from bilibili", "电影
 var correct = Work("星轨乐队！(2022)【动漫】from bilibili", "动漫", 10002, "【bilibili1】 第1话 新的开始");
 var alternative = Work("星轨乐队！(2022)【动漫】from qq", "动漫", 30002, "【qq1】 第1话");
 Check(show, [movie, correct, alternative], "matched", 10002, 30002);
+var original = Work("星の軌跡！(2022)【动漫】from bahamut", "动漫", 44002, "第1集");
+Check(show, [correct, original, correct], "matched", 10002, 44002);
+Check(show, [correct, Work("星の軌跡！(2022)【动漫】from bahamut", "动漫", 44002, "第1集 加长版")], "ambiguous");
+Check(show, [correct, Work("星の軌跡！(2022)【动漫】from bilibili", "动漫", 44002, "第1集")], "ambiguous");
 Check(show, [correct, alternative, Work("星轨乐队！(2022)【动漫】from bahamut", "动漫", 40002, "第1集"),
     Work("星轨乐队！(2022)【动漫】from iqiyi", "动漫", 50002, "第1集")], "matched", 10002, 30002, 40002);
 Check(show with { Season = 2 }, [movie, correct], "unmatched");
@@ -27,10 +31,10 @@ var catalogWork = JsonSerializer.SerializeToElement(new {
         new { episodeId = 44, seasonId = "", episodeNumber = "S1", episodeTitle = "第1话 特典" },
         new { episodeId = 45, seasonId = "", episodeNumber = "1.5", episodeTitle = "第1话 回顾" } }
 });
-var catalog = new SourceWork(catalogWork, 2022);
+var catalog = new SourceWork(catalogWork, 2022, Catalog: true);
 void VerifyCatalog(TitleMetadata metadata, bool truncated, string status, params long[] ids)
 {
-    var match = SourceMatch.Choose([catalog], metadata, false, truncated, true);
+    var match = SourceMatch.Choose([catalog], metadata, truncated);
     if (match.Status != status || !match.Preferred.Select(c => c.EpisodeId).SequenceEqual(ids) || match.Candidates.Count != 5)
         throw new Exception($"Unexpected catalog match for S{metadata.Season}: {match.Status}");
 }
@@ -47,7 +51,8 @@ static object Work(string animeTitle, string typeDescription, int id, string epi
 static void Check(TitleMetadata metadata, object[] animes, string status, params long[] ids)
 {
     var json = JsonSerializer.SerializeToElement(new { animes });
-    var result = SourceMatch.Choose(json, metadata, false);
+    var page = SourceMatch.EpisodePage(json, false);
+    var result = SourceMatch.Choose(page.Works, metadata, page.Truncated);
     var actual = result.Preferred.Select(c => c.EpisodeId);
     if (result.Status != status || !actual.SequenceEqual(ids))
         throw new Exception($"Expected {status} [{string.Join(",", ids)}], got {result.Status} [{string.Join(",", actual)}]");
