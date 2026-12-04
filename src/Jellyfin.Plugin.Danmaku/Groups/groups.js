@@ -694,11 +694,18 @@
         setupAppearance(dialog,ctx);
         setupSourceChoice(dialog,ctx);
         dialog.querySelector('.dmk-close').addEventListener('click',()=>dialog.close());
-        dialog.addEventListener('click',event=>{
-            if (event.target!==dialog) return;
+        function onBackdrop(event) {
+            if (event.target!==dialog) return false;
             const bounds=dialog.getBoundingClientRect();
-            if (event.clientX<bounds.left || event.clientX>bounds.right || event.clientY<bounds.top || event.clientY>bounds.bottom) dialog.close();
+            return event.clientX<bounds.left || event.clientX>bounds.right || event.clientY<bounds.top || event.clientY>bounds.bottom;
+        }
+        dialog.addEventListener('click',event=>{
+            if (onBackdrop(event)) dialog.close();
         });
+        // Jellyfin handles volume on document. Let the browser scroll the panel itself.
+        dialog.addEventListener('wheel',event=>{
+            if (!onBackdrop(event)) event.stopPropagation();
+        },{passive:true});
         for (const type of ['keydown','keyup','keypress']) dialog.addEventListener(type,e=>e.stopPropagation());
         dialog.addEventListener('close',()=>{
             dialog.remove();
